@@ -311,25 +311,101 @@ def cmd_toggle():
 
 # ---- supervisor --------------------------------------------------------------
 
+def log(message):
+    print(f"{datetime.datetime.now():%F %T} {message}", flush=True)
+
+
+class Microphone:
+    """The source being recorded, and whether its mute state is ours to put back."""
+
+    def __init__(self, source):
+        self.id, self.name, self.desc = source
+        self.unmuted = False          # by us, and nobody has touched it since
+
+    def unmute(self):
+        """Unmute it if it is muted. Returns what went wrong, if anything did."""
+        muted = is_muted(self.id)
+        if muted is None:
+            return f"the microphone {self.desc} disappeared"
+        if muted:
+            if not set_muted(self.id, False):
+                return f"could not unmute {self.desc}"
+            self.unmuted = True
+            log(f"unmuted {self.name} for the recording")
+        return None
+
+    def check(self):
+        """Once the mute state differs from what we set, the user has taken over and it is left alone."""
+        if self.unmuted and is_muted(self.id) is True:
+            self.unmuted = False
+            log(f"{self.name} was muted by someone else during the recording; leaving it alone")
+
+    def restore(self):
+        if self.unmuted and is_muted(self.id) is False:
+            set_muted(self.id, True)
+            log(f"re-muted {self.name}")
+
+
+class SourceChanges:
+    """Tells when a source may have changed: from pactl, or without it every half second."""
+
+    def __init__(self):
+        self.sub = None
+        if shutil.which("pactl"):
+            self.sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+
+    def wait(self):
+        """Returns after half a second at most: whether something may have changed."""
+        if not self.sub:
+            time.sleep(0.5)
+            return True
+        ready, _, _ = select.select([self.sub.stdout], [], [], 0.5)
+        if not ready:
+            return False
+        chunk = os.read(self.sub.stdout.fileno(), 65536).decode(errors="replace")
+        if not chunk:
+            self.sub.wait()
+            self.sub = None
+        return " on source " in chunk or " on server " in chunk
+
+    def close(self):
+        if self.sub:
+            self.sub.terminate()
+
+
+def last_error(rec, otherwise):
+    """The last line that pw-record, which has ended, had to say."""
+    return ((rec.stderr.read() or "").strip().splitlines() or [otherwise])[-1]
+
+
+def start_recorder(path, source):
+    """(pw-record, None), or (None, what went wrong)."""
+    try:
+        rec = subprocess.Popen(["pw-record", "--target", source, "--channels", "1", "--rate", "48000",
+                                "-P", '{ media.role=Communication node.description="Voice Recorder" }',
+                                path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        return None, f"pw-record failed to start: {e.strerror}"
+    try:
+        rec.wait(START_CHECK)
+    except subprocess.TimeoutExpired:
+        return rec, None
+    remove(path)
+    return None, f"pw-record failed to start: {last_error(rec, f'exit status {rec.returncode}')}"
+
+
 def supervise(args):
     """Own one recording: unmute, run pw-record, watch the mute state, re-mute,
     report. Runs detached from the command that started it."""
-    path = args["file"]
-    node_id, node_name, desc = args["source"]
+    path, mic = args["file"], Microphone(args["source"])
     name = os.path.basename(path)
-    result = {"file": path, "ok": False}
-    owned = False                     # we unmuted it and nobody has touched it since
     stopping = False
 
-    def log(m):
-        print(f"{datetime.datetime.now():%F %T} {m}", flush=True)
-
-    def finish(ok, message, title, body, kept=False):
-        if owned and is_muted(node_id) is False:
-            set_muted(node_id, True)
-            log(f"re-muted {node_name}")
-        result.update(ok=ok, message=message)
-        write_json(RESULT, result)
+    def finish(ok, message, title, body, kept=False, **more):
+        mic.restore()
+        write_json(RESULT, {"file": path, "ok": ok, "message": message, **more})
         remove(STATE, STOP_REQUEST)
         if kept:                      # a file to open: Play / Show in folder
             notify_file(title, body, path, "normal" if ok else "critical",
@@ -345,81 +421,40 @@ def supervise(args):
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
 
-    was_muted = is_muted(node_id)
-    if was_muted is None:
-        msg = f"the microphone {desc} disappeared"
-        return finish(False, msg, "Voice recording failed", msg)
-    if was_muted:
-        if not set_muted(node_id, False):
-            msg = f"could not unmute {desc}"
-            return finish(False, msg, "Voice recording failed", msg)
-        owned = True
-        log(f"unmuted {node_name} for the recording")
-    try:
-        rec = subprocess.Popen(["pw-record", "--target", node_name, "--channels", "1", "--rate", "48000",
-                                "-P", '{ media.role=Communication node.description="Voice Recorder" }',
-                                path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.PIPE, text=True)
-    except OSError as e:
-        msg = f"pw-record failed to start: {e.strerror}"
-        return finish(False, msg, "Voice recording failed", msg)
+    why = mic.unmute()
     started = time.time()
-    try:
-        rec.wait(START_CHECK)
-        err = (rec.stderr.read() or "").strip().splitlines()
-        msg = f"pw-record failed to start: {err[-1] if err else f'exit status {rec.returncode}'}"
-        remove(path)
-        return finish(False, msg, "Voice recording failed", msg)
-    except subprocess.TimeoutExpired:
-        pass
+    if not why:
+        rec, why = start_recorder(path, mic.name)
+    if why:
+        return finish(False, why, "Voice recording failed", why)
     write_json(STATE, {"status": "recording", "file": path, "started": started,
-                       "supervisor": os.getpid(), "recorder": rec.pid, "source_id": node_id,
-                       "source_name": node_name, "source_desc": desc, "unmuted_by_us": owned})
-    notify("Recording started", f"{desc} → {name}"
-           + ("\nMicrophone unmuted for the recording" if owned else ""), icon="media-record")
-    log(f"recording {node_name} to {path}" + (" (unmuted)" if owned else ""))
+                       "supervisor": os.getpid(), "recorder": rec.pid, "source_id": mic.id,
+                       "source_name": mic.name, "source_desc": mic.desc, "unmuted_by_us": mic.unmuted})
+    notify("Recording started", f"{mic.desc} → {name}"
+           + ("\nMicrophone unmuted for the recording" if mic.unmuted else ""), icon="media-record")
+    log(f"recording {mic.name} to {path}" + (" (unmuted)" if mic.unmuted else ""))
 
-    # Watch the mute state while recording: once it differs from what we set,
-    # the user has taken over and it is left alone at the end.
-    sub = None
-    if shutil.which("pactl"):
-        sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, text=True)
-    sent_int = False
+    changes, told = SourceChanges(), False
     while rec.poll() is None:
-        if stopping and not sent_int:
+        if stopping and not told:
             rec.send_signal(signal.SIGINT)
-            sent_int = True
-        changed = True
-        if sub:
-            changed = False
-            ready, _, _ = select.select([sub.stdout], [], [], 0.5)
-            if ready:
-                chunk = os.read(sub.stdout.fileno(), 65536).decode(errors="replace")
-                if not chunk:
-                    sub.wait()
-                    sub = None
-                changed = " on source " in chunk or " on server " in chunk
-        else:
-            time.sleep(0.5)
-        if changed and owned and is_muted(node_id) is True:
-            owned = False
-            log(f"{node_name} was muted by someone else during the recording; leaving it alone")
-    if sub:
-        sub.terminate()
+            told = True
+        if changes.wait():
+            mic.check()
+    changes.close()
+
     secs = time.time() - started
-    err = (rec.stderr.read() or "").strip().splitlines()
-    requested = stopping or os.path.exists(STOP_REQUEST)
+    why = last_error(rec, f"pw-record exited with status {rec.returncode}")
     size = os.path.getsize(path) if os.path.exists(path) else 0
-    result["seconds"] = secs
-    if requested and size > 0:
-        return finish(True, f"saved {path} ({secs:.1f} s)", "Recording saved", f"{name}\nin {tilde(DIR)}", kept=True)
-    why = err[-1] if err else f"pw-record exited with status {rec.returncode}"
-    if size > 0:
+    if size and (stopping or os.path.exists(STOP_REQUEST)):
+        return finish(True, f"saved {path} ({secs:.1f} s)", "Recording saved", f"{name}\nin {tilde(DIR)}",
+                      kept=True, seconds=secs)
+    if size:
         return finish(False, f"recording stopped unexpectedly ({why}); kept {path}",
-                      "Recording stopped unexpectedly", f"{why}\nWhat was recorded is in {name}", kept=True)
+                      "Recording stopped unexpectedly", f"{why}\nWhat was recorded is in {name}",
+                      kept=True, seconds=secs)
     return finish(False, f"recording stopped unexpectedly ({why}); nothing was saved",
-                  "Recording stopped unexpectedly", why)
+                  "Recording stopped unexpectedly", why, seconds=secs)
 
 
 USAGE = """usage: voice-rec start|stop|status|open|toggle

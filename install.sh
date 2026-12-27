@@ -118,7 +118,7 @@ set_aside() {
 same_file() { [[ -f $2 && ! -L $2 ]] && cmp -s -- "$1" "$2"; }
 
 install_files() {
-    local entry from to mode
+    local entry from to mode changed=""
     say "Files"
     for entry in "${FILES[@]}"; do
         IFS='|' read -r from to mode <<<"$entry"
@@ -140,8 +140,11 @@ install_files() {
         install -m "$mode" -- "$REPO/$from" "$TEMP"
         mv -- "$TEMP" "$to"
         TEMP=""
+        changed=1
         say "  installed: $(short "$to")"
     done
+    # Noctalia then reloads the service, which would otherwise keep running the old voice-notes
+    if [[ -n $changed ]]; then touch -- "$PLUGIN/service.luau"; fi
 }
 
 # ---- speech model ----------------------------------------------------------

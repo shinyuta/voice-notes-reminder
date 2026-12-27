@@ -19,8 +19,8 @@ Everything else you say is saved as a note you can search and play back.
 For Arch Linux with Noctalia. The installer checks for everything else in [Requirements](#requirements) and prints the `pacman` command for what's missing.
 
 ```bash
-git clone https://github.com/shinyuta/voice-notes.git
-cd voice-notes
+git clone https://github.com/shinyuta/voice-notes-reminder.git
+cd voice-notes-reminder
 ./install.sh
 ```
 

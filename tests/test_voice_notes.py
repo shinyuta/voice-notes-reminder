@@ -1081,6 +1081,17 @@ class Commands(Base):
         self.assertEqual((r.returncode, r.stderr), (1, "voice-notes: there is no recording nope\n"))
         self.assertEqual(self.run_it("bogus").returncode, 2)
 
+    def test_number_of_arguments(self):
+        for args in ((), ("done",), ("done", "a", "b"), ("edit", "a", "b"), ("edit", *"abcde"), ("remind",),
+                     ("reminders", "a"), ("panel", "a"), ("show",)):
+            r = self.run_it(*args)
+            self.assertEqual((r.returncode, r.stderr[:12]), (2, "voice-notes:"), args)
+
+    def test_edit_with_the_time_in_either_place(self):
+        self.store(("2099-02-01", "x"))
+        for args in (("3/5/2099 8:30pm", "Call"), ("3/5/2099", "8:30pm", "Call")):
+            self.assertEqual(self.run_it("edit", "r0", *args).stdout, "Thu Mar 5, 2099, 8:30 PM: Call\n")
+
 
 if __name__ == "__main__":
     unittest.main()

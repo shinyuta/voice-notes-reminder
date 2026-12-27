@@ -95,6 +95,20 @@ class Problem(Exception):
     """Something to tell the user."""
 
 
+def tilde(path):
+    return path.replace(HOME, "~", 1)
+
+
+def capital(text):
+    """text with a capital letter in front."""
+    return text[:1].upper() + text[1:]
+
+
+def last_line(output, otherwise):
+    """The last line of a program's errors, which says what went wrong."""
+    return (output.strip().splitlines() or [otherwise])[-1]
+
+
 # ---- dates and times, as people say them ------------------------------------------
 #
 # The only place where dates and times are understood. "now" is always passed in,
@@ -893,7 +907,7 @@ def read_field(text, now):
         raise Problem(f'"{rest or text.strip()}" was not understood as a date or time. {EXAMPLES}')
     d = resolve(p, now)
     if d["problem"]:
-        raise Problem(f"{d['problem'][:1].upper()}{d['problem'][1:]}. {EXAMPLES}")
+        raise Problem(f"{capital(d['problem'])}. {EXAMPLES}")
     return d
 
 
@@ -938,7 +952,7 @@ ABOUT = re.compile(r"(?:(?:about|of)\b\s*)?", re.I)
 def clean(text):
     text = LEADING.sub("", " ".join(text.split())).strip(" ,;:-–—")
     text = re.sub(r"(?<!\.\w)\.$", "", text)               # but keep "3 p.m."
-    return text[:1].upper() + text[1:]
+    return capital(text)
 
 
 def read_lead(text, start):
@@ -1041,9 +1055,9 @@ def read_json(path, default):
     except FileNotFoundError:
         return default
     except (OSError, ValueError) as e:
-        raise Problem(f"cannot read {path.replace(HOME, '~', 1)}: {e}") from e
+        raise Problem(f"cannot read {tilde(path)}: {e}") from e
     if not isinstance(data, type(default)):
-        raise Problem(f"cannot read {path.replace(HOME, '~', 1)}: unexpected contents")
+        raise Problem(f"cannot read {tilde(path)}: unexpected contents")
     return data
 
 
@@ -1092,10 +1106,14 @@ def transcript(note):
     return os.path.join(DIR, f"{note}.txt")
 
 
+def bare_name(arg):
+    """A recording's name from a name or a path."""
+    return re.sub(r"\.(ogg|txt)$", "", os.path.basename(arg))
+
+
 def note_name(arg):
-    """A recording's name from a name or a path; it must exist in the folder."""
-    note = os.path.basename(arg)
-    note = note[:-4] if note.endswith((".ogg", ".txt")) else note
+    """The same for one that must exist in the folder."""
+    note = bare_name(arg)
     if not note or not os.path.isfile(audio(note)):
         raise Problem(f"there is no recording {note or arg}")
     return note
@@ -1168,15 +1186,14 @@ def recognize(path):
         if not shutil.which(tool):
             raise Problem(f"{tool} is not installed (package {package})")
     if not os.path.isfile(MODEL):
-        raise Problem(f"the speech model is missing: {MODEL.replace(HOME, '~', 1)}")
+        raise Problem(f"the speech model is missing: {tilde(MODEL)}")
     with tempfile.TemporaryDirectory(prefix="voice-notes-") as tmp:
         wav = f"{tmp}/audio.wav"
         r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
                             "-ar", "16000", "-c:a", "pcm_s16le", "-bitexact", wav],
                            capture_output=True, text=True, errors="replace")
         if r.returncode or not os.path.isfile(wav):
-            why = (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1]
-            raise Problem(f"the audio cannot be read: {why}")
+            raise Problem(f"the audio cannot be read: {last_line(r.stderr, 'ffmpeg failed')}")
         level = loudest(wav)
         if level < SILENCE_DB:
             return ""
@@ -1189,8 +1206,7 @@ def recognize(path):
         except subprocess.TimeoutExpired:
             raise Problem("whisper took too long and was stopped") from None
         if r.returncode:
-            why = (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
-            raise Problem(f"whisper failed: {why}")
+            raise Problem(f"whisper failed: {last_line(r.stderr, f'exit status {r.returncode}')}")
         text = tidy(r.stdout)
         if level < QUIET_DB and text.lower().strip(" .!?") in STOCK:
             return ""
@@ -1213,10 +1229,7 @@ def transcribe(note):
         have = {(r.get("note"), r.get("source")) for r in all_}
         for n, r in enumerate(find_reminders(text, recorded(note))):
             if (note, n) not in have:
-                r.update(id=uuid.uuid4().hex[:8], note=note, source=n, done=False,
-                         created=datetime.datetime.now().isoformat(timespec="seconds"))
-                new.append(r)
-                all_.append({k: v for k, v in r.items() if k != "moved"})
+                new.append(store(all_, r, note, n))
     write_file(transcript(note), text + "\n")
     set_status(note)
     return new
@@ -1229,14 +1242,18 @@ def queue(notes):
     start_worker()
 
 
+def start_detached(cmd):
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 def run_apart(cmd, *options):
     """Start cmd in a unit of its own, so that it does not end with whatever called this."""
     if shutil.which("systemd-run") and subprocess.run(
             ["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", *options, *cmd],
             stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
         return
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    start_detached(cmd)
 
 
 def start_worker():
@@ -1279,7 +1296,7 @@ def work():
                        "\n".join(describe(r) for r in good), note)
             for r in new:
                 if r["problem"]:
-                    notify("Reminder needs fixing", f"{r['problem'][:1].upper()}{r['problem'][1:]}\n{r['text']}",
+                    notify("Reminder needs fixing", f"{capital(r['problem'])}\n{r['text']}",
                            note, fix=True)
 
 
@@ -1380,7 +1397,7 @@ def play(note):
     """Play a recording; whatever was playing stops. Returns once it is heard, raises if it cannot be."""
     path = audio(note)
     if not os.path.isfile(path):
-        raise Problem(f"The recording {note} is missing: {path.replace(HOME, '~', 1)} does not exist.")
+        raise Problem(f"The recording {note} is missing: {tilde(path)} does not exist.")
     if not os.path.getsize(path):
         raise Problem(f"The recording {note} is empty.")
     with lock("player"):
@@ -1558,13 +1575,18 @@ def exact_label(r):
     return f"{d:%a, %b} {d.day}, {d.year}, {hours_label(r) or 'all day'}"
 
 
+def clock_of(time):
+    """8:30 PM for "20:30\""""
+    return clock(*map(int, time.split(":")))
+
+
 def time_label(r):
-    return clock(*map(int, r["time"].split(":"))) if r.get("time") else ""
+    return clock_of(r["time"]) if r.get("time") else ""
 
 
 def hours_label(r):
     """8:00 AM – 4:00 PM, or 8:00 AM without an end"""
-    return time_label(r) + (f" – {clock(*map(int, r['end'].split(':')))}" if r.get("time") and r.get("end") else "")
+    return time_label(r) + (f" – {clock_of(r['end'])}" if r.get("time") and r.get("end") else "")
 
 
 def label(r, now):
@@ -1643,6 +1665,15 @@ def alert_due(now):
     return min(waiting, default=math.inf)
 
 
+def store(reminders, r, note="", source=0):
+    """Add what finish() gave to reminders, without "moved", which is only for telling the user.
+    note and source: the recording and which of its reminders this is; a typed one has neither."""
+    r = {**r, "id": uuid.uuid4().hex[:8], "note": note, "source": source, "done": False,
+         "created": datetime.datetime.now().isoformat(timespec="seconds")}
+    reminders.append({k: v for k, v in r.items() if k != "moved"})
+    return r
+
+
 def remind(words, now=None):
     """Add a typed reminder. One that cannot be used raises, and nothing is stored."""
     now = now or datetime.datetime.now()
@@ -1650,13 +1681,9 @@ def remind(words, now=None):
     if not r["text"]:
         raise Problem('Type what to be reminded of, like "call mom tomorrow at 8:30".')
     if r["problem"]:
-        raise Problem(f"{r['problem'][:1].upper()}{r['problem'][1:]}. {EXAMPLES}")
-    moved = r.pop("moved")
-    r.update(id=uuid.uuid4().hex[:8], note="", source=0, done=False,
-             created=datetime.datetime.now().isoformat(timespec="seconds"))
+        raise Problem(f"{capital(r['problem'])}. {EXAMPLES}")
     with changing(REMINDERS, []) as all_:
-        all_.append(r)
-    return {**r, "moved": moved}
+        return store(all_, r)
 
 
 def change(rid, **values):
@@ -1760,7 +1787,7 @@ def snippet(text, at, width=110):
 
 
 def when(moment):
-    return f"{moment:%b} {moment.day}, {moment.year} {moment.hour % 12 or 12}:{moment:%M %p}"
+    return f"{moment:%b} {moment.day}, {moment.year} {clock(moment.hour, moment.minute)}"
 
 
 def read_transcript(note):
@@ -1832,32 +1859,32 @@ def fingerprint():
     return out
 
 
+def row(r, now):
+    """A reminder as the bar and the panel get it: with everything they show, as text."""
+    out = {"id": r["id"], "text": r["text"], "note": r["note"], "done": bool(r.get("done")),
+           "overdue": state_of(r, now) == "overdue", "problem": r.get("problem") or ""}
+    if not r.get("date"):
+        return {**out, "today": False, "date_input": r.get("heard") or "",
+                **dict.fromkeys(("label", "kind", "relative", "exact", "bar", "tip", "hours", "time_input"), "")}
+    d = datetime.date.fromisoformat(r["date"])
+    return {**out, "today": d == now.date(), "label": label(r, now), "kind": kind_of(r["text"]) or "reminder",
+            "relative": relative_label(r, now), "exact": exact_label(r), "bar": bar_label(r, now),
+            "tip": tip_label(r, now), "hours": hours_label(r), "date_input": f"{d.month}/{d.day}/{d.year}",
+            "time_input": hours_label(r).replace("–", "to")}
+
+
 def snapshot():
     now = datetime.datetime.now()
     try:
         reminders, status = read_json(REMINDERS, []), read_json(STATUS, {})
         o = overview(reminders, now)
-
-        def row(r):
-            d = datetime.date.fromisoformat(r["date"]) if r.get("date") else None
-            return {"id": r["id"], "text": r["text"], "note": r["note"], "done": bool(r.get("done")),
-                    "overdue": state_of(r, now) == "overdue", "problem": r.get("problem") or "", "heard": r.get("heard") or "",
-                    "label": label(r, now) if d else "",
-                    "kind": kind_of(r["text"]) or "reminder" if d else "",
-                    "relative": relative_label(r, now) if d else "", "exact": exact_label(r) if d else "",
-                    "bar": bar_label(r, now) if d else "", "tip": tip_label(r, now) if d else "",
-                    "today": d == now.date(),
-                    "date_input": f"{d.month}/{d.day}/{d.year}" if d else r.get("heard") or "",
-                    "hours": hours_label(r) if d else "",
-                    "time_input": hours_label(r).replace("–", "to") if d else ""}
-        states = [s.get("state") for s in status.values()]
         done = sorted((r for r in reminders if r.get("done")), key=lambda r: r.get("date") or "", reverse=True)
-        return {"next": row(o["next"]) if o["next"] else None, "more": o["more"],
-                "overdue": [row(r) for r in o["overdue"]], "fix": [row(r) for r in o["fix"]],
-                "coming": [row(r) for r in o["coming"]],
-                "groups": [{"title": title, "rows": [row(r) for r in g]} for title, g in grouped(o["coming"], now)],
-                "done": [row(r) for r in done],
-                "pending": states.count("pending"), "failed": states.count("failed") + states.count("silent"),
+        return {"next": row(o["next"], now) if o["next"] else None, "more": o["more"],
+                "overdue": [row(r, now) for r in o["overdue"]], "fix": [row(r, now) for r in o["fix"]],
+                "coming": [row(r, now) for r in o["coming"]],
+                "groups": [{"title": title, "rows": [row(r, now) for r in g]} for title, g in grouped(o["coming"], now)],
+                "done": [row(r, now) for r in done],
+                "pending": sum(s.get("state") == "pending" for s in status.values()),
                 "missing": sum(n not in status for n in missing()), "error": ""}
     except (Problem, KeyError, TypeError, ValueError) as e:
         return {"error": str(e) or "the reminders file is damaged"}
@@ -1919,92 +1946,109 @@ def needs_terminal(path):
 
 def launch(path):
     if not os.path.exists(path):
-        raise Problem(f"{path.replace(HOME, '~', 1)} does not exist")
+        raise Problem(f"{tilde(path)} does not exist")
     terminal = ["ghostty", "-e"] if needs_terminal(path) and shutil.which("ghostty") else []
-    subprocess.Popen([*terminal, "xdg-open", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    start_detached([*terminal, "xdg-open", path])
+
+
+def cmd_retry(arg):
+    note = note_name(arg)
+    if os.path.exists(transcript(note)):
+        raise Problem(f"{note} already has a transcript")
+    queue([note])
+
+
+def cmd_transcribe_missing():
+    notes = missing()
+    if notes:
+        queue(notes)
+    print(f"queued {len(notes)} recording(s)")
+
+
+def cmd_search(*words, as_json=False):
+    res = search(" ".join(words))
+    if as_json:
+        print(json.dumps(res))
+        return
+    for r in res["results"]:
+        state = "" if r["state"] == "done" else f"[{r['state']}] "
+        print(f"{r['kind']:8}  {r['when']}  {state}{r['snippet']}\n          "
+              f"{audio(r['note']) if r['note'] else 'typed'}")
+    print(f"{res['total']} found")
+
+
+def cmd_reminders():
+    s = snapshot()
+    if s["error"]:
+        raise Problem(s["error"])
+    for title, key in (("Needs fixing", "fix"), ("Overdue", "overdue"), ("Coming up", "coming"), ("Done", "done")):
+        for r in s[key]:
+            print(f"{title:12}  {r['id']}  {r['label'] or r['problem']}: {r['text']}  ({r['note'] or 'typed'})")
+
+
+def cmd_edit(rid, date, *rest):
+    """ID WHEN TEXT or ID DATE TIME TEXT"""
+    *time, text = rest
+    print(describe(edit(rid, date, text, time="".join(time))))
+
+
+def cmd_text(note):
+    with open(transcript(os.path.basename(note)), errors="replace") as f:
+        print(f.read(), end="")
+
+
+def cmd_notify_play(note):
+    """play, asked from a notification: there is no terminal or panel to show what went wrong."""
+    try:
+        play(bare_name(note))
+    except Problem as e:
+        run_apart(["notify-send", "-a", APP, "-u", "critical", "-i", "dialog-error", "Cannot play the recording", str(e)])
+
+
+def open_panel(context):
+    r = subprocess.run(["noctalia", "msg", "panel-open", "local/voice-notes:panel", context],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Problem(f"the panel did not open: {(r.stderr or r.stdout).strip()}")
+
+
+COMMANDS = {                                # name: (function, fewest arguments, most)
+    "add": (lambda file: queue([note_name(file)]), 1, 1),
+    "retry": (cmd_retry, 1, 1),
+    "missing": (lambda: print("\n".join(missing()) or "every recording has a transcript"), 0, 0),
+    "transcribe-missing": (cmd_transcribe_missing, 0, 0),
+    "search": (cmd_search, 0, math.inf),
+    "reminders": (cmd_reminders, 0, 0),
+    "done": (lambda rid: change(rid, done=True), 1, 1),
+    "undo": (lambda rid: change(rid, done=False), 1, 1),
+    "delete": (delete, 1, 1),
+    "delete-recording": (lambda note: delete_recording(bare_name(note)), 1, 1),
+    "edit": (cmd_edit, 3, 4),
+    "remind": (lambda *words: print(describe(remind(" ".join(words)))), 1, math.inf),
+    "text": (cmd_text, 1, 1),
+    "play": (lambda note: play(bare_name(note)), 1, 1),
+    "notify-play": (cmd_notify_play, 1, 1),
+    "pause": (pause, 0, 0),
+    "stop": (stop, 0, 0),
+    "open": (lambda note: launch(transcript(os.path.basename(note))), 1, 1),
+    "panel": (lambda: open_panel("search"), 0, 0),
+    "show": (lambda note: open_panel(f"show:{note_name(note)}"), 1, 1),
+    "fix": (lambda note: open_panel(f"fix:{note_name(note)}"), 1, 1),
+    "show-reminder": (lambda rid: open_panel("reminders"), 1, 1),
+    "watch": (watch, 0, 0),
+    "_work": (work, 0, 0),
+}
 
 
 def main(argv):
     cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
-    as_json = "--json" in args[:1]
+    as_json = args[:1] == ["--json"]
     args = args[1:] if as_json else args
-    if cmd == "add" and len(args) == 1:
-        queue([note_name(args[0])])
-    elif cmd == "retry" and len(args) == 1:
-        note = note_name(args[0])
-        if os.path.exists(transcript(note)):
-            raise Problem(f"{note} already has a transcript")
-        queue([note])
-    elif cmd == "missing" and not args:
-        print("\n".join(missing()) or "every recording has a transcript")
-    elif cmd == "transcribe-missing" and not args:
-        notes = missing()
-        if notes:
-            queue(notes)
-        print(f"queued {len(notes)} recording(s)")
-    elif cmd == "search":
-        res = search(" ".join(args))
-        if as_json:
-            print(json.dumps(res))
-        else:
-            for r in res["results"]:
-                state = "" if r["state"] == "done" else f"[{r['state']}] "
-                print(f"{r['kind']:8}  {r['when']}  {state}{r['snippet']}\n          "
-                      f"{audio(r['note']) if r['note'] else 'typed'}")
-            print(f"{res['total']} found")
-    elif cmd == "reminders" and not args:
-        s = snapshot()
-        if s["error"]:
-            raise Problem(s["error"])
-        for title, key in (("Needs fixing", "fix"), ("Overdue", "overdue"), ("Coming up", "coming"), ("Done", "done")):
-            for r in s[key]:
-                print(f"{title:12}  {r['id']}  {r['label'] or r['problem']}: {r['text']}  ({r['note'] or 'typed'})")
-    elif cmd in ("done", "undo") and len(args) == 1:
-        change(args[0], done=cmd == "done")
-    elif cmd == "delete" and len(args) == 1:
-        delete(args[0])
-    elif cmd == "delete-recording" and len(args) == 1:
-        delete_recording(re.sub(r"\.(ogg|txt)$", "", os.path.basename(args[0])))
-    elif cmd == "edit" and len(args) == 3:
-        print(describe(edit(*args)))
-    elif cmd == "edit" and len(args) == 4:
-        rid, date, time, text = args
-        print(describe(edit(rid, date, text, time=time)))
-    elif cmd == "remind" and args:
-        print(describe(remind(" ".join(args))))
-    elif cmd == "text" and len(args) == 1:
-        with open(transcript(os.path.basename(args[0])), errors="replace") as f:
-            print(f.read(), end="")
-    elif cmd in ("play", "notify-play") and len(args) == 1:
-        note = re.sub(r"\.(ogg|txt)$", "", os.path.basename(args[0]))
-        try:
-            play(note)
-        except Problem as e:
-            if cmd == "play":
-                raise
-            run_apart(["notify-send", "-a", APP, "-u", "critical", "-i", "dialog-error",     # asked from a notification
-                       "Cannot play the recording", str(e)])
-    elif cmd == "pause" and not args:
-        pause()
-    elif cmd == "stop" and not args:
-        stop()
-    elif cmd == "open" and len(args) == 1:
-        launch(transcript(os.path.basename(args[0])))
-    elif cmd in ("show", "fix", "show-reminder") and len(args) == 1 or cmd == "panel" and not args:
-        # the panel, at a transcript, at a note's reminder that needs fixing, at the reminders, or at the search
-        context = "reminders" if cmd == "show-reminder" else f"{cmd}:{note_name(args[0])}" if args else "search"
-        r = subprocess.run(["noctalia", "msg", "panel-open", "local/voice-notes:panel", context],
-                           capture_output=True, text=True)
-        if r.returncode:
-            raise Problem(f"the panel did not open: {(r.stderr or r.stdout).strip()}")
-    elif cmd == "watch" and not args:
-        watch()
-    elif cmd == "_work" and not args:
-        work()
-    else:
+    run, fewest, most = COMMANDS.get(cmd, (None, 0, -1))
+    if not fewest <= len(args) <= most:
         print(__doc__.split("\n\nNOTE is")[0], file=sys.stderr)
         return 2
+    run(*args, **({"as_json": as_json} if run is cmd_search else {}))
     return 0
 
 

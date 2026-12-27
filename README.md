@@ -181,9 +181,9 @@ In the next table, `NOTE` is a recording's name, such as `2026-03-05_14-30-00`. 
 flowchart TB
     key([Key press]) --> rec[voice-rec]
     rec -->|".ogg"| notes[voice-notes]
-    notes <-->|"audio, text"| whisper[whisper.cpp]
-    notes -->|".txt"| folder[(Recordings)]
     notes -->|"reminders.json"| data[(Reminders)]
+    notes -->|".txt"| folder[(Recordings)]
+    notes <-->|"audio, text"| whisper[whisper.cpp]
     data --> watch[voice-notes watch]
     watch -->|"JSON lines"| plugin[Noctalia bar and panel]
 ```

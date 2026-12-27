@@ -329,7 +329,39 @@ class Alerts(Base):
         self.assertEqual(soon, at("2026-01-10T09:30").timestamp())
         self.assertEqual(self.v.alert_due(at("2026-01-10T09:30")), at("2026-01-10T20:00").timestamp())
         self.v.alert_due(at("2026-01-10T09:31"))
-        self.notify.assert_called_once_with("call", "Reminder for Today 9:30 AM", "r0", due=True)
+        self.notify.assert_called_once_with("call", "Reminder for Today 9:30 AM", "r0", "due")
+
+    def test_snooze(self):
+        self.store(("2026-01-10", "call", {"time": "09:00"}), ("2026-01-09", "all day"))
+        self.v.alert_due(NOW)
+        self.v.snooze("r0", now=at("2026-01-10T09:03"))
+        self.v.snooze("r1", "60", at("2026-01-10T09:03"))
+        self.assertEqual([self.v.snoozed_label(r) for r in self.reminders()], ["9:13 AM", "10:03 AM"])
+        self.assertEqual(self.v.state_of(self.reminders()[0], at("2026-01-10T09:05")), "overdue")
+        self.assertEqual(self.v.alert_due(at("2026-01-10T09:12")), at("2026-01-10T09:13").timestamp())
+        self.assertEqual(self.notify.call_count, 1)
+        self.v.alert_due(at("2026-01-10T09:13"))
+        self.v.alert_due(at("2026-01-10T09:20"))
+        self.assertEqual([c.args[2] for c in self.notify.call_args_list], ["r0", "r0"])       # once more, not twice
+        self.v.alert_due(at("2026-01-10T10:03"))
+        self.assertEqual(self.notify.call_args.args[:2], ("all day", "Reminder for Jan 9"))
+        self.assertEqual([self.v.snoozed_label(r) for r in self.reminders()], ["", ""])
+
+    def test_snooze_ends_when_it_is_done_or_moved(self):
+        for end in (["done", "r0"], ["edit", "r0", "1/1/2099", "call"]):
+            self.store(("2026-01-09", "call", {"alerted": True}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.v.main(["", "snooze", "r0"])
+                self.v.main(["", *end])
+                self.v.main(["", "undo", "r0"])
+            self.v.alert_due(datetime.datetime(2098, 1, 1))
+        self.notify.assert_not_called()
+
+    def test_snooze_refuses_what_makes_no_sense(self):
+        self.store(("2026-01-09", "call"), ("2099-01-09", "later"))
+        for args in (("r1",), ("r0", "0"), ("r0", "-5"), ("r0", "soon"), ("r0", "9999"), ("nope",)):
+            with self.assertRaises(self.v.Problem):
+                self.v.snooze(*args)
 
     def test_moving_it_alerts_again(self):
         self.store(("2026-01-10", "call", {"time": "08:30", "alerted": True}))
@@ -732,6 +764,18 @@ class Editing(Base):
             self.v.delete("nope")
         self.assertEqual(self.reminders(), before)
 
+    def test_delete_and_restore(self):
+        self.store(("2026-02-01", "one", {"time": "08:30"}), ("2026-02-02", "two"))
+        before = self.reminders()
+        gone = json.dumps(self.v.delete("r0"))
+        self.assertEqual(self.reminders(), before[1:])
+        self.v.restore(gone)
+        self.assertEqual(self.reminders(), [before[1], before[0]])
+        for bad in (gone, "", "[]", "{}", "5", '{"id": "x"}', '{"id": "x", "text": "a", "note": "", "date": "soon"}'):
+            with self.assertRaises(self.v.Problem):
+                self.v.restore(bad)
+        self.assertEqual(len(self.reminders()), 2)
+
     def test_damaged_file_is_not_replaced(self):
         os.makedirs(self.data)
         with open(self.v.REMINDERS, "w") as f:
@@ -1070,6 +1114,48 @@ class Playback(Base):
         with mock.patch.object(self.v, "launch") as launch:
             self.v.main(["voice-notes", "play", f"{self.dir}/{self.sound()}.ogg"])
         launch.assert_not_called()
+
+
+class Notices(Base):
+    """What a click on a notification runs, with a stand-in for notify-send that prints the click."""
+
+    def click(self, kind, choice):
+        loader = importlib.machinery.SourceFileLoader("voice_notes_2", SCRIPT)
+        v = importlib.util.module_from_spec(importlib.util.spec_from_loader("voice_notes_2", loader))
+        loader.exec_module(v)
+        bin_ = f"{self.dir}/bin"
+        os.makedirs(bin_, exist_ok=True)
+        for name, text in (("notify-send", f'printf "%s\\n" "$@" > "{bin_}/shown"; echo "{choice}"'),
+                           ("voice-notes", f'echo "$@" > "{bin_}/ran"'), ("voice-rec", f'echo "voice-rec $@" > "{bin_}/ran"')):
+            with open(f"{bin_}/{name}", "w") as f:
+                f.write(f"#!/bin/sh\n{text}\n")
+            os.chmod(f"{bin_}/{name}", 0o755)
+        env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"}
+        with mock.patch.object(v, "run_apart", lambda cmd: subprocess.run(cmd, env=env, check=True)), \
+             mock.patch.object(v, "__file__", f"{bin_}/voice-notes"):
+            v.notify("-title", "a \"body\"", "ID", kind)
+        with open(f"{bin_}/shown") as f:
+            shown = f.read().splitlines()
+        self.assertEqual(shown[-3:], ["--", "-title", 'a "body"'])
+        ran = f"{bin_}/ran"
+        if not os.path.exists(ran):
+            return ""
+        with open(ran) as f:
+            text = f.read().strip()
+        os.remove(ran)
+        return text
+
+    def test_clicks(self):
+        for kind, choice, runs in (
+                ("due", "default", "show-reminder ID"), ("due", "done", "done ID"), ("due", "snooze", "snooze ID"),
+                ("due", "", ""), ("added", "default", "show ID"), ("added", "notify-play", "notify-play ID"),
+                ("added", "folder", "voice-rec open"), ("failed", "default", "retry ID"), ("fix", "default", "fix ID")):
+            self.assertEqual(self.click(kind, choice), runs, (kind, choice))
+
+    def test_every_button_is_a_command(self):
+        for _, _, buttons in self.v.NOTICES.values():
+            for _, command in buttons:
+                self.assertTrue(command == "folder" or command in self.v.COMMANDS, command)
 
 
 class Commands(Base):

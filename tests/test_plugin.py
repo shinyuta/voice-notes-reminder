@@ -56,7 +56,7 @@ def run(entry, script, plugin=PLUGIN):
 
 def reminder(rid, text, **more):
     """A reminder as voice-notes gives it."""
-    return {"id": rid, "text": text, "note": "", "done": False, "overdue": False, "problem": "", "label": "Jan 13",
+    return {"id": rid, "text": text, "note": "", "done": False, "overdue": False, "snoozed": "", "problem": "", "label": "Jan 13",
             "kind": "reminder", "relative": "In 3 days", "exact": "Tue, Jan 13, 2026, all day", "bar": "3D",
             "tip": "1/13", "today": False, "date_input": "1/13/2026", "hours": "", "time_input": "", **more}
 
@@ -149,6 +149,26 @@ class PanelIcon(unittest.TestCase):
                   f"set('notes', {lua(state([CALL], [LATE_EXAM]))}) print(icons())\n"
                   "print(all('input')[4].props.value) click('Save') print(calls[1])")
         self.assertEqual(out, ["school:tertiary", "alarm:error", "Call dad", "edit a 1/13/2026  Call dad"])
+
+    def test_snooze(self):
+        out = run("panel.luau", f"set('notes', {lua(state([CALL]))}) print((pcall(click, 'Notify again in 10 minutes')))\n"
+                  f"set('notes', {lua(state([], [LATE]))}) click('Notify again in 10 minutes') print(calls[1])\n"
+                  f"set('notes', {lua(state([], [{**LATE, 'snoozed': '8:40 PM'}]))}) print(words())")
+        self.assertEqual(out[:2], ["false", "snooze a"])
+        self.assertIn("|1 hour ago · again at 8:40 PM", out[2])
+
+    def test_undo_a_delete(self):
+        for start, ask in (("", "Delete"), ("onOpen('search') ", "Reminder only"), ("onOpen('search') ", "Recording too")):
+            found = {"total": 1, "results": [{"kind": "reminder", "id": "a", "note": "N", "done": False, "overdue": False,
+                                              "when": "Today", "snippet": "Call mom", "state": "done"}]}
+            out = run("panel.luau", f"set('notes', {lua(state([CALL]))}) replies.search = {lua(found)} replies.delete = 'RECORD' "
+                      f"{start}click('Delete the reminder') click('{ask}') print(words()) click('Undo') print(words())\n"
+                      "print(table.concat(calls, '|'))")
+            self.assertIn("Deleted: Call mom", out[0])
+            self.assertNotIn("Deleted", out[1])
+            self.assertIn("|delete a|" if start else "delete a|", out[2])
+            self.assertIn("restore RECORD", out[2])
+            self.assertEqual("delete-recording N" in out[2], ask == "Recording too")
 
     def test_buttons_of_an_overdue_one(self):
         out = run("panel.luau", f"set('notes', {lua(state([], [LATE]))}) click('Done') "

@@ -9,7 +9,10 @@
   voice-notes search [WORDS]     search notes and reminders (no words: list everything)
   voice-notes reminders          list the reminders
   voice-notes remind WORDS       add a reminder: voice-notes remind call mom tomorrow at 8:30
-  voice-notes done|undo|delete ID
+  voice-notes done|undo ID       mark a reminder as done, or not done
+  voice-notes snooze ID [MINUTES]      notify again in 10 minutes, or in so many
+  voice-notes delete ID          prints what it deleted, which restore takes
+  voice-notes restore REMINDER   put a deleted reminder back
   voice-notes delete-recording NOTE    move the recording and its transcript to the trash
   voice-notes edit ID WHEN TEXT  WHEN is a date, a time or both; or apart:
   voice-notes edit ID DATE TIME TEXT   (an empty TIME: all day)
@@ -86,6 +89,7 @@ PLAYER = f"{RUN}/voice-notes/player.sock"
 MPV = ["mpv", "--no-config", "--load-scripts=no", "--ytdl=no", "--no-terminal", "--vid=no", "--force-window=no",
        "--idle=yes", "--audio-client-name=Voice Notes"]
 APP = "Voice Notes"
+SNOOZE = 10                         # minutes
 SILENCE_DB = -50                    # loudest 0.1 s below this: nothing was said
 QUIET_DB = -35                      # below this, a lone stock phrase is whisper imagining things
 STOCK = {"you", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "okay", "so"}
@@ -1282,50 +1286,55 @@ def work():
             except (Problem, OSError) as e:
                 set_status(note, "failed", str(e))
                 print(f"{note}: failed: {e}", flush=True)
-                notify("Transcription failed", f"{e}\nThe recording {note} is kept.", note, retry=True)
+                notify("Transcription failed", f"{e}\nThe recording {note} is kept.", note, "failed")
                 continue
             state = read_json(STATUS, {}).get(note, {}).get("state", "done")
             print(f"{note}: {state}, {len(new)} reminder(s)", flush=True)
             if state == "silent":
-                notify("No speech found", f"The recording {note} is kept.", note, retry=True)
+                notify("No speech found", f"The recording {note} is kept.", note, "failed")
             if new:
                 close_saved_notification(note)
             good = [r for r in new if not r["problem"]]
             if good:
                 notify("Reminder added" if len(good) == 1 else f"{len(good)} reminders added",
-                       "\n".join(describe(r) for r in good), note)
+                       "\n".join(describe(r) for r in good), note, "added")
             for r in new:
                 if r["problem"]:
                     notify("Reminder needs fixing", f"{capital(r['problem'])}\n{r['text']}",
-                           note, fix=True)
+                           note, "fix")
 
 
-# Like voice-rec's "Recording saved": clicking the notification or its button
-# acts on it, in a detached shell because notify-send waits for that.
+# The notifications: (urgency, icon, [(button, command)]). A button runs voice-notes with its command and
+# what the notification is about, a recording or for "due" a reminder; a click anywhere else is the first one.
+PLAY_AND_FOLDER = [("Play recording", "notify-play"), ("Show in folder", "folder")]
+NOTICES = {
+    "added": ("normal", "appointment-soon", [("Show", "show"), *PLAY_AND_FOLDER]),
+    "failed": ("critical", "dialog-error", [("Try again", "retry"), *PLAY_AND_FOLDER]),
+    "fix": ("critical", "dialog-error", [("Fix it", "fix"), *PLAY_AND_FOLDER]),
+    "due": ("critical", "appointment-soon", [("Show", "show-reminder"), ("Mark as done", "done"), ("Snooze", "snooze")]),
+}
+
+# Runs detached, because notify-send waits for the click.
 NOTIFY = r'''
-app=$1 urgency=$2 icon=$3 title=$4 body=$5 target=$6 me=$7 label=$8 action=$9
-shift 9
-if [ -n "$3" ]; then set -- "$1" "$2" -A folder="Show in folder"; else set -- "$1" "$2"; fi
-second=$1 then=$2
-shift 2
-choice=$(notify-send -a "$app" -u "$urgency" -i "$icon" -A default="$label" -A second="$second" "$@" "$title" "$body")
+me=$1 target=$2 first=$3
+shift 3
+choice=$(notify-send "$@")
+[ "$choice" != default ] || choice=$first
 case "$choice" in
-    default) "$me" "$action" "$target" ;;
-    second) "$me" "$then" "$target" ;;
+    "") ;;
     folder) "${me%/*}/voice-rec" open ;;
+    *) "$me" "$choice" "$target" ;;
 esac
 '''
 
 
-def notify(title, body, target, retry=False, fix=False, due=False):
-    """target: a recording, or with due the id of a reminder whose time has come."""
-    label, action = ("Try again", "retry") if retry else ("Fix it", "fix") if fix else \
-        ("Show", "show-reminder" if due else "show")
-    second = ("Mark as done", "done") if due else ("Play recording", "notify-play")
-    urgency = "critical" if retry or fix or due else "normal"
-    icon = "dialog-error" if retry or fix else "appointment-soon"
-    cmd = ["sh", "-c", NOTIFY, "voice-notes-notify", APP, urgency, icon, title, body, target,
-           os.path.realpath(__file__), label, action, *second, "" if due else "folder"]
+def notify(title, body, target, kind):
+    """kind: one of NOTICES; target: the recording or reminder that its buttons are for."""
+    urgency, icon, buttons = NOTICES[kind]
+    (text, first), *others = buttons
+    actions = [f"--action={name}={button}" for button, name in [(text, "default"), *others]]
+    cmd = ["sh", "-c", NOTIFY, "voice-notes-notify", os.path.realpath(__file__), target, first,
+           "-a", APP, "-u", urgency, "-i", icon, *actions, "--", title, body]
     with contextlib.suppress(OSError):
         run_apart(cmd)
 
@@ -1648,20 +1657,21 @@ def overview(reminders, now):
 
 
 def alert_due(now):
-    """Notify about each reminder whose time has come, once. Returns when the next one is due."""
+    """Notify about each reminder whose time has come, once, and again after a snooze. Returns when
+    the next one is due."""
     ready, waiting = [], []
     with changing(REMINDERS, []) as all_:
         for r in all_:
-            at = due(r)
-            if at is None or r.get("done") or r.get("problem") or r.get("alerted"):
+            at = r.get("snoozed") or due(r)
+            if at is None or r.get("done") or r.get("problem") or r.get("alerted") and not r.get("snoozed"):
                 continue
             if at <= now.timestamp():
-                r["alerted"] = True
+                r.update(alerted=True, snoozed=None)
                 ready.append(dict(r))
             else:
                 waiting.append(at)
     for r in ready:
-        notify(r["text"], f"Reminder for {label(r, now)}", r["id"], due=True)
+        notify(r["text"], f"Reminder for {label(r, now)}", r["id"], "due")
     return min(waiting, default=math.inf)
 
 
@@ -1695,6 +1705,33 @@ def change(rid, **values):
         raise Problem(f"there is no reminder {rid}")
 
 
+def snooze(rid, minutes=SNOOZE, now=None):
+    """Notify again in so many minutes. The reminder keeps its time, so it stays overdue meanwhile."""
+    now = now or datetime.datetime.now()
+    try:
+        minutes = int(minutes)
+    except ValueError:
+        minutes = 0
+    if not 1 <= minutes <= 1440:
+        raise Problem("Snooze for 1 to 1440 minutes.")
+    with changing(REMINDERS, []) as all_:
+        for r in all_:
+            if r.get("id") == rid:
+                if not r.get("alerted") and state_of(r, now) != "overdue":
+                    raise Problem("That reminder is not due yet.")     # it would miss its own time
+                r["snoozed"] = int(now.timestamp()) + minutes * 60
+                return dict(r)
+        raise Problem(f"there is no reminder {rid}")
+
+
+def snoozed_label(r):
+    """Until when, like 8:40 PM, or "" if it is not snoozed."""
+    if not r.get("snoozed"):
+        return ""
+    until = datetime.datetime.fromtimestamp(r["snoozed"])
+    return clock(until.hour, until.minute)
+
+
 def edit(rid, date, text, now=None, time=""):
     now = now or datetime.datetime.now()
     text = " ".join(text.split())
@@ -1702,7 +1739,7 @@ def edit(rid, date, text, now=None, time=""):
     if not text:
         raise Problem("Type what to be reminded of.")
     values = {"date": d["date"], "time": d["time"], "end": d.get("end"), "fold": d.get("fold", 0), "text": text}
-    change(rid, **values, problem=None, alerted=False)
+    change(rid, **values, problem=None, alerted=False, snoozed=None)
     return {**values, "moved": d["moved"]}
 
 
@@ -1716,11 +1753,25 @@ def linked(reminders):
 
 
 def delete(rid):
+    """Returns the reminder, for restore(). It is not kept anywhere else."""
     with changing(REMINDERS, []) as all_:
-        keep = [r for r in all_ if r.get("id") != rid]
-        if len(keep) == len(all_):
-            raise Problem(f"there is no reminder {rid}")
-        all_[:] = keep
+        for i, r in enumerate(all_):
+            if r.get("id") == rid:
+                return all_.pop(i)
+        raise Problem(f"there is no reminder {rid}")
+
+
+def restore(text):
+    """Put back a reminder as delete printed it."""
+    try:
+        r = json.loads(text)
+        row(r, datetime.datetime.now())                      # everything that is shown of it is there
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Problem("that is not a deleted reminder") from e
+    with changing(REMINDERS, []) as all_:
+        if any(other.get("id") == r["id"] for other in all_):
+            raise Problem(f"there already is a reminder {r['id']}")
+        all_.append(r)
 
 
 def delete_recording(note):
@@ -1860,7 +1911,7 @@ def fingerprint():
 def row(r, now):
     """A reminder as the bar and the panel get it: with everything they show, as text."""
     out = {"id": r["id"], "text": r["text"], "note": r["note"], "done": bool(r.get("done")),
-           "overdue": state_of(r, now) == "overdue", "problem": r.get("problem") or ""}
+           "overdue": state_of(r, now) == "overdue", "snoozed": snoozed_label(r), "problem": r.get("problem") or ""}
     if not r.get("date"):
         return {**out, "today": False, "date_input": r.get("heard") or "",
                 **dict.fromkeys(("label", "kind", "relative", "exact", "bar", "tip", "hours", "time_input"), "")}
@@ -2017,9 +2068,11 @@ COMMANDS = {                                # name: (function, fewest arguments,
     "transcribe-missing": (cmd_transcribe_missing, 0, 0),
     "search": (cmd_search, 0, math.inf),
     "reminders": (cmd_reminders, 0, 0),
-    "done": (lambda rid: change(rid, done=True), 1, 1),
+    "done": (lambda rid: change(rid, done=True, snoozed=None), 1, 1),
     "undo": (lambda rid: change(rid, done=False), 1, 1),
-    "delete": (delete, 1, 1),
+    "snooze": (lambda *args: print(f"Again at {snoozed_label(snooze(*args))}"), 1, 2),
+    "delete": (lambda rid: print(json.dumps(delete(rid), ensure_ascii=False)), 1, 1),
+    "restore": (restore, 1, 1),
     "delete-recording": (lambda note: delete_recording(bare_name(note)), 1, 1),
     "edit": (cmd_edit, 3, 4),
     "remind": (lambda *words: print(describe(remind(" ".join(words)))), 1, math.inf),

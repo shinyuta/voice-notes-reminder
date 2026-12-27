@@ -139,7 +139,9 @@ The Search tab looks through every transcript and reminder, and you can read or 
 
 <img src="docs/search.webp" width="766" alt="Search tab listing upcoming and finished reminders">
 
-You get a notification when a reminder is due, with a button to mark it as done.
+You get a notification when a reminder is due, with buttons to mark it as done or to be notified again in 10 minutes. The panel can do that for overdue ones too. A snoozed reminder keeps its own time, so it stays overdue.
+
+After you delete a reminder, you can undo it until the panel closes.
 
 <!-- Screenshot 5 goes here: docs/notification.webp -->
 
@@ -161,7 +163,10 @@ In the next table, `NOTE` is a recording's name, such as `2026-03-05_14-30-00`. 
 |---|---|
 | `voice-notes remind call mom tomorrow at 8:30` | Adds a reminder |
 | `voice-notes reminders` | Lists the reminders |
-| `voice-notes done ID`, `undo ID`, `delete ID` | Marks one as done or not done, or deletes it |
+| `voice-notes done ID`, `undo ID` | Marks one as done or not done |
+| `voice-notes snooze ID`, `snooze ID 30` | Notifies you again in 10 minutes, or in 30 |
+| `voice-notes delete ID` | Deletes one and prints it |
+| `voice-notes restore REMINDER` | Puts back what `delete` printed. Quote it with `'` |
 | `voice-notes edit ID "friday 6pm" "Call mom"` | Changes when and what |
 | `voice-notes edit ID friday "8am to 4pm" "Work"` | The same, with the date and time apart. An empty time (`""`) means all day |
 | `voice-notes search dentist` | Searches notes and reminders. Without words, lists everything |

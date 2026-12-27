@@ -21,6 +21,7 @@ local found = { total = 0, results = {} }
 local reading = nil              -- { note, text }: the transcript being shown
 local editing = nil              -- { id, date, time, text }: the reminder being edited
 local deleting = nil             -- id of the reminder, or name of the recording, whose delete awaits a yes
+local deleted = nil              -- { text, record }: the reminder deleted last, to undo it
 local showDone = false
 local feedback = ""              -- an error, or
 local info = ""                  -- what was understood of the reminder just saved
@@ -141,6 +142,27 @@ local function hint(glyph, text)
   })
 end
 
+local function deleteReminder(id, text, done)
+  deleting = nil
+  call({ "delete", id }, function(ok, out)
+    if ok then deleted = { text = text, record = out } end
+    if done then done() end
+  end)
+end
+
+local function undoRow()
+  return ui.row({ key = "undo", gap = 8, align = "center" }, {
+    ui.label({ text = "Deleted: " .. deleted.text, maxLines = 1, flexGrow = 1, maxWidth = 480 }),
+    textButton("Undo", "outline", function()
+      call({ "restore", deleted.record }, function(ok)
+        if not ok then return end
+        deleted = nil
+        if tab == "search" then runSearch() end
+      end)
+    end, "arrow-back-up"),
+  })
+end
+
 local function startEdit(r)
   editing = { id = r.id, date = r.date_input, time = r.time_input, text = r.text }
 end
@@ -210,8 +232,9 @@ local function whenRow(r, color)
     table.insert(when, ui.label({ text = r.hours, fontSize = 12, color = "on_surface" }))
   end
   table.insert(when, ui.label({
-    text = r.problem ~= "" and ("Needs fixing: " .. r.problem) or r.done and r.label or r.relative,
-    fontSize = 12, maxLines = 2, maxWidth = 380, color = color }))
+    text = r.problem ~= "" and ("Needs fixing: " .. r.problem) or r.done and r.label
+      or (r.snoozed or "") ~= "" and `{r.relative} · again at {r.snoozed}` or r.relative,
+    fontSize = 12, maxLines = 2, maxWidth = r.overdue and 340 or 380, color = color }))
   return ui.row({ gap = 8, align = "center" }, when)
 end
 
@@ -223,7 +246,7 @@ local function reminderCard(r, color)
       variant = "ghost", controlSize = "sm",
       onClick = function() call({ r.done and "undo" or "done", r.id }) end }),
     ui.column({ gap = 2, flexGrow = 1, align = "stretch" }, {
-      ui.label({ text = r.text ~= "" and r.text or "(no text)", maxLines = 3, maxWidth = 380,
+      ui.label({ text = r.text ~= "" and r.text or "(no text)", maxLines = 3, maxWidth = r.overdue and 340 or 380,
         color = r.done and "on_surface_variant" or "on_surface" }),
       whenRow(r, color),
     }),
@@ -233,6 +256,9 @@ local function reminderCard(r, color)
       render()
     end, problem and "primary" or nil),
   }
+  if r.overdue then
+    table.insert(buttons, iconButton("alarm-snooze", "Notify again in 10 minutes", function() call({ "snooze", r.id }) end))
+  end
   if r.note ~= "" then                              -- not a typed one
     table.insert(buttons, transcriptButton(r.note))
     table.insert(buttons, playButton(r.note))
@@ -242,10 +268,7 @@ local function reminderCard(r, color)
   if deleting == r.id then
     table.insert(rows, confirmDelete(
       r.note ~= "" and "Delete this reminder? The recording is kept." or "Delete this reminder?",
-      { textButton("Delete", "destructive", function()
-        deleting = nil
-        call({ "delete", r.id })
-      end) }))
+      { textButton("Delete", "destructive", function() deleteReminder(r.id, r.text) end) }))
   end
   return card("r-" .. r.id, rows)
 end
@@ -291,25 +314,22 @@ local STATES = { pending = "Transcribing…", missing = "Not transcribed yet", f
 
 -- Delete, and what it asks first. A recording goes to the trash with its transcript.
 local function askDelete(r)
-  local reminder, recording = r.kind == "reminder", r.note ~= ""
-  local function button(text, commands)
-    return textButton(text, "destructive", function()
-      deleting = nil
-      local function step(i)
-        if commands[i] == nil then return runSearch() end
-        call(commands[i], function(ok) if ok then step(i + 1) else runSearch() end end)
-      end
-      step(1)
-    end)
+  local function button(text, action) return textButton(text, "destructive", action) end
+  local function deleteRecording(done)
+    deleting = nil
+    call({ "delete-recording", r.note }, done)
   end
-  if not reminder then
-    return confirmDelete("Move this recording to the trash?", { button("Delete", { { "delete-recording", r.note } }) })
+  if r.kind ~= "reminder" then
+    return confirmDelete("Move this recording to the trash?", { button("Delete", function() deleteRecording(runSearch) end) })
   end
-  local buttons = { button(recording and "Reminder only" or "Delete", { { "delete", r.id } }) }
-  if recording then
-    table.insert(buttons, button("Recording too", { { "delete-recording", r.note }, { "delete", r.id } }))
-  end
-  return confirmDelete("Delete this reminder?", buttons)
+  local function reminderOnly() deleteReminder(r.id, r.snippet, runSearch) end
+  if r.note == "" then return confirmDelete("Delete this reminder?", { button("Delete", reminderOnly) }) end
+  return confirmDelete("Delete this reminder?", {
+    button("Reminder only", reminderOnly),
+    button("Recording too", function()
+      deleteRecording(function(ok) if ok then reminderOnly() else runSearch() end end)
+    end),
+  })
 end
 
 local function resultCard(r)
@@ -426,6 +446,7 @@ render = function()
   local view = reading ~= nil and transcriptView or tab == "search" and searchView or remindersView
   local children, list = view()
   if player.note ~= "" then table.insert(children, playerCard()) end
+  if deleted ~= nil and reading == nil then table.insert(children, undoRow()) end
   local err = (state.error or "") ~= "" and state.error or feedback
   if err ~= "" then
     table.insert(children, ui.label({ key = "error", text = err, color = "error", maxLines = 3, maxWidth = 600 }))
@@ -454,7 +475,7 @@ end)
 function onOpen(context)
   state = noctalia.state.get(shared.NOTES) or state
   player = noctalia.state.get(shared.PLAYER) or SILENT
-  reading, editing, deleting, feedback, info = nil, nil, nil, "", ""
+  reading, editing, deleting, deleted, feedback, info = nil, nil, nil, nil, "", ""
   local what, note = tostring(context or ""):match("^(%a+):?(.*)$")
   if what == "search" then
     tab = "search"

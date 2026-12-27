@@ -9,8 +9,6 @@
 
 local shared = require("./shared.luau")
 
-local STATE_KEY = "notes"
-local PLAYER_KEY = "player"
 local PANEL_ID = "local/voice-notes:panel"
 local MAX_CHARS = 30            -- of a reminder in the tooltip
 local SHOWN = 18                -- letters of the reminder's text on the bar
@@ -57,6 +55,10 @@ local function scroller(text, color)
   })
 end
 
+local function isPlaying()
+  return player ~= nil and player.note ~= ""
+end
+
 local function draw()
   if state == nil then
     barWidget.render(ui.glyph({ name = "bell", color = "on_surface_variant" }))
@@ -95,7 +97,7 @@ local function draw()
     table.insert(children, ui.row({ key = "reminder", gap = 0, align = "center" }, parts))
   end
 
-  if player ~= nil and player.note ~= "" then
+  if isPlaying() then
     count(player.paused and "player-pause" or "player-play", "primary")
   end
   if #fix > 0 then
@@ -123,7 +125,7 @@ local function tooltip()
     return
   end
   local overdue, fix, tip = state.overdue or {}, state.fix or {}, {}
-  if player ~= nil and player.note ~= "" then
+  if isPlaying() then
     table.insert(tip, { key = player.paused and "Paused" or "Playing", value = short(player.title) })
   end
   for i, r in ipairs(state.coming or {}) do
@@ -158,7 +160,7 @@ function onClick()
   noctalia.togglePanel(PANEL_ID)
 end
 
-noctalia.state.watch(STATE_KEY, function(value)
+noctalia.state.watch(shared.NOTES, function(value)
   if type(value) == "table" then
     state = value
     render()
@@ -166,7 +168,7 @@ noctalia.state.watch(STATE_KEY, function(value)
   end
 end)
 
-noctalia.state.watch(PLAYER_KEY, function(value)
+noctalia.state.watch(shared.PLAYER, function(value)
   local old = player
   player = value
   -- not for every second that passes
@@ -176,7 +178,7 @@ noctalia.state.watch(PLAYER_KEY, function(value)
   end
 end)
 
-state = noctalia.state.get(STATE_KEY)
-player = noctalia.state.get(PLAYER_KEY)
+state = noctalia.state.get(shared.NOTES)
+player = noctalia.state.get(shared.PLAYER)
 render()
 tooltip()

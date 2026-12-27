@@ -5,22 +5,13 @@
 
 local shared = require("./shared.luau")
 
-local STATE_KEY = "notes"
 local MAX_ROWS = 60              -- drawing is on a time budget
 
--- Where install.sh puts it, else wherever PATH has it.
-local function findHelper()
-  local installed = noctalia.expandPath("~/.local/bin/voice-notes")
-  if noctalia.fileExists(installed) or not noctalia.commandExists("voice-notes") then return installed end
-  return "voice-notes"
-end
-local BIN = findHelper()
-
-local PLAYER_KEY = "player"
+local BIN = shared.findHelper()
 local SILENT = { note = "", title = "", paused = false, position = 0, length = 0 }
 
-local state = noctalia.state.get(STATE_KEY) or {}
-local player = noctalia.state.get(PLAYER_KEY) or SILENT
+local state = noctalia.state.get(shared.NOTES) or {}
+local player = noctalia.state.get(shared.PLAYER) or SILENT
 local tab = "reminders"          -- reminders | search
 local query, asked = "", 0       -- the search box; number of the latest search
 local found = { total = 0, results = {} }
@@ -69,6 +60,32 @@ local function iconButton(glyph, tooltip, onClick, variant)
     onClick = onClick })
 end
 
+local function textButton(text, variant, onClick, glyph)
+  return ui.button({ text = text, glyph = glyph, variant = variant, controlSize = "sm", onClick = onClick })
+end
+
+-- A question under a card, with the buttons that answer it, and Keep.
+local function confirmDelete(question, buttons)
+  local row = { ui.label({ text = question, fontSize = 12, flexGrow = 1 }) }
+  for _, b in ipairs(buttons) do table.insert(row, b) end
+  table.insert(row, textButton("Keep", "outline", function()
+    deleting = nil
+    render()
+  end))
+  return ui.row({ gap = 6, align = "center" }, row)
+end
+
+local function deleteButton(tooltip, id)
+  return iconButton("trash", tooltip, function()
+    deleting = id
+    render()
+  end)
+end
+
+local function transcriptButton(note)
+  return iconButton("file-text", "Read the transcript", function() read(note) end)
+end
+
 -- Play, or pause and go on when it is this recording that is being played.
 local function playButton(note)
   if player.note == note then
@@ -104,6 +121,10 @@ local function hint(glyph, text)
     ui.glyph({ name = glyph, size = 36, color = "on_surface_variant" }),
     ui.label({ text = text, color = "on_surface_variant", textAlign = "center", maxLines = 3 }),
   })
+end
+
+local function startEdit(r)
+  editing = { id = r.id, date = r.date_input, time = r.time_input, text = r.text }
 end
 
 local function saveEdit()
@@ -143,36 +164,42 @@ local function kindSign(kind, overdue)
   })
 end
 
-local function reminderCard(r, color)
-  if editing ~= nil and editing.id == r.id then
-    local e = editing
-    return card("edit-" .. r.id, {
-      ui.row({ gap = 6, align = "center" }, {
-        ui.input({ key = "date-" .. r.id, value = e.date, placeholder = "Date", width = 115,
-          controlSize = "sm", focus = true, onChange = function(v) e.date = v end, onSubmit = saveEdit }),
-        ui.input({ key = "time-" .. r.id, value = e.time, placeholder = "Add time", width = 195,
-          controlSize = "sm", onChange = function(v) e.time = v end, onSubmit = saveEdit }),
-        ui.input({ key = "text-" .. r.id, value = e.text, placeholder = "Remind me of", flexGrow = 1,
-          controlSize = "sm", onChange = function(v) e.text = v end, onSubmit = saveEdit }),
-      }),
-      ui.row({ gap = 6 }, {
-        ui.button({ text = "Save", glyph = "check", variant = "primary", controlSize = "sm", onClick = saveEdit }),
-        ui.button({ text = "Cancel", variant = "outline", controlSize = "sm", onClick = function()
-          editing, feedback = nil, ""
-          render()
-        end }),
-      }),
-    })
-  end
-  local problem = r.problem ~= ""
-  -- Done ones keep their date; the others say how long, with the date on the pencil.
+local function editCard(e)
+  return card("edit-" .. e.id, {
+    ui.row({ gap = 6, align = "center" }, {
+      ui.input({ key = "date-" .. e.id, value = e.date, placeholder = "Date", width = 115,
+        controlSize = "sm", focus = true, onChange = function(v) e.date = v end, onSubmit = saveEdit }),
+      ui.input({ key = "time-" .. e.id, value = e.time, placeholder = "Add time", width = 195,
+        controlSize = "sm", onChange = function(v) e.time = v end, onSubmit = saveEdit }),
+      ui.input({ key = "text-" .. e.id, value = e.text, placeholder = "Remind me of", flexGrow = 1,
+        controlSize = "sm", onChange = function(v) e.text = v end, onSubmit = saveEdit }),
+    }),
+    ui.row({ gap = 6 }, {
+      textButton("Save", "primary", saveEdit, "check"),
+      textButton("Cancel", "outline", function()
+        editing, feedback = nil, ""
+        render()
+      end),
+    }),
+  })
+end
+
+-- Its type and when it is. Done ones keep their date; the others say how long, with the date on the pencil.
+local function whenRow(r, color)
   local when = {}
   if KINDS[r.kind] ~= nil then table.insert(when, kindSign(KINDS[r.kind], r.overdue)) end
   if (r.hours or "") ~= "" and not r.done then          -- a done one's label has it
     table.insert(when, ui.label({ text = r.hours, fontSize = 12, color = "on_surface" }))
   end
-  table.insert(when, ui.label({ text = problem and ("Needs fixing: " .. r.problem) or r.done and r.label or r.relative,
+  table.insert(when, ui.label({
+    text = r.problem ~= "" and ("Needs fixing: " .. r.problem) or r.done and r.label or r.relative,
     fontSize = 12, maxLines = 2, maxWidth = 380, color = color }))
+  return ui.row({ gap = 8, align = "center" }, when)
+end
+
+local function reminderCard(r, color)
+  if editing ~= nil and editing.id == r.id then return editCard(editing) end
+  local problem = r.problem ~= ""
   local buttons = {
     ui.button({ glyph = r.done and "square-check" or "square", tooltip = r.done and "Not done" or "Done",
       variant = "ghost", controlSize = "sm",
@@ -180,35 +207,27 @@ local function reminderCard(r, color)
     ui.column({ gap = 2, flexGrow = 1, align = "stretch" }, {
       ui.label({ text = r.text ~= "" and r.text or "(no text)", maxLines = 3, maxWidth = 380,
         color = r.done and "on_surface_variant" or "on_surface" }),
-      ui.row({ gap = 8, align = "center" }, when),
+      whenRow(r, color),
     }),
     iconButton("pencil", problem and "Fix" or `Edit · {r.exact}`, function()
-      editing = { id = r.id, date = r.date_input, time = r.time_input, text = r.text }
+      startEdit(r)
       deleting, feedback = nil, ""
       render()
     end, problem and "primary" or nil),
   }
   if r.note ~= "" then                              -- not a typed one
-    table.insert(buttons, iconButton("file-text", "Read the transcript", function() read(r.note) end))
+    table.insert(buttons, transcriptButton(r.note))
     table.insert(buttons, playButton(r.note))
   end
-  table.insert(buttons, iconButton("trash", "Delete the reminder", function()
-    deleting = r.id
-    render()
-  end))
+  table.insert(buttons, deleteButton("Delete the reminder", r.id))
   local rows = { ui.row({ gap = 8, align = "center" }, buttons) }
   if deleting == r.id then
-    table.insert(rows, ui.row({ gap = 6, align = "center" }, {
-      ui.label({ text = r.note ~= "" and "Delete this reminder? The recording is kept." or "Delete this reminder?", fontSize = 12, flexGrow = 1 }),
-      ui.button({ text = "Delete", variant = "destructive", controlSize = "sm", onClick = function()
+    table.insert(rows, confirmDelete(
+      r.note ~= "" and "Delete this reminder? The recording is kept." or "Delete this reminder?",
+      { textButton("Delete", "destructive", function()
         deleting = nil
         call({ "delete", r.id })
-      end }),
-      ui.button({ text = "Keep", variant = "outline", controlSize = "sm", onClick = function()
-        deleting = nil
-        render()
-      end }),
-    }))
+      end) }))
   end
   return card("r-" .. r.id, rows)
 end
@@ -256,30 +275,23 @@ local STATES = { pending = "Transcribing…", missing = "Not transcribed yet", f
 local function askDelete(r)
   local reminder, recording = r.kind == "reminder", r.note ~= ""
   local function button(text, commands)
-    return ui.button({ text = text, variant = "destructive", controlSize = "sm", onClick = function()
+    return textButton(text, "destructive", function()
       deleting = nil
       local function step(i)
         if commands[i] == nil then return runSearch() end
         call(commands[i], function(ok) if ok then step(i + 1) else runSearch() end end)
       end
       step(1)
-    end })
+    end)
   end
-  local row = { ui.label({ text = reminder and "Delete this reminder?" or "Move this recording to the trash?",
-    fontSize = 12, flexGrow = 1 }) }
-  if reminder then
-    table.insert(row, button(recording and "Reminder only" or "Delete", { { "delete", r.id } }))
-    if recording then
-      table.insert(row, button("Recording too", { { "delete-recording", r.note }, { "delete", r.id } }))
-    end
-  else
-    table.insert(row, button("Delete", { { "delete-recording", r.note } }))
+  if not reminder then
+    return confirmDelete("Move this recording to the trash?", { button("Delete", { { "delete-recording", r.note } }) })
   end
-  table.insert(row, ui.button({ text = "Keep", variant = "outline", controlSize = "sm", onClick = function()
-    deleting = nil
-    render()
-  end }))
-  return ui.row({ gap = 6, align = "center" }, row)
+  local buttons = { button(recording and "Reminder only" or "Delete", { { "delete", r.id } }) }
+  if recording then
+    table.insert(buttons, button("Recording too", { { "delete-recording", r.note }, { "delete", r.id } }))
+  end
+  return confirmDelete("Delete this reminder?", buttons)
 end
 
 local function resultCard(r)
@@ -304,7 +316,7 @@ local function resultCard(r)
   if typed then
     -- nothing to read or play
   elseif r.state == "done" then
-    table.insert(buttons, iconButton("file-text", "Read the transcript", function() read(r.note) end))
+    table.insert(buttons, transcriptButton(r.note))
   elseif r.state ~= "pending" then
     table.insert(buttons, iconButton("refresh", r.state == "missing" and "Transcribe" or "Try again", function()
       call({ "retry", r.note })
@@ -312,10 +324,7 @@ local function resultCard(r)
   end
   if not typed then table.insert(buttons, playButton(r.note)) end
   if r.state ~= "pending" then
-    table.insert(buttons, iconButton("trash", r.kind == "reminder" and "Delete the reminder" or "Delete the recording", function()
-      deleting = id
-      render()
-    end))
+    table.insert(buttons, deleteButton(r.kind == "reminder" and "Delete the reminder" or "Delete the recording", id))
   end
   local rows = { ui.row({ gap = 8, align = "center" }, buttons) }
   if deleting == id then table.insert(rows, askDelete(r)) end
@@ -328,8 +337,7 @@ local function searchList()
     table.insert(rows, card("missing", { ui.row({ gap = 8, align = "center" }, {
       ui.label({ text = `{state.missing} recording{state.missing == 1 and "" or "s"} without a transcript`,
         flexGrow = 1 }),
-      ui.button({ text = "Transcribe", glyph = "file-text", variant = "primary", controlSize = "sm",
-        onClick = function() call({ "transcribe-missing" }) end }),
+      textButton("Transcribe", "primary", function() call({ "transcribe-missing" }) end, "file-text"),
     }) }))
   end
   for i, r in ipairs(found.results or {}) do
@@ -354,46 +362,51 @@ local function tabButton(text, id)
     end })
 end
 
+-- Each view: what stays at the top, and the list below it.
+
+local function transcriptView()
+  local note = reading.note
+  return { ui.row({ gap = 8, align = "center" }, {
+    iconButton("arrow-left", "Back", function()
+      reading = nil
+      render()
+    end),
+    ui.label({ text = note, fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
+    playButton(note),
+    textButton("Open file", "outline", function() call({ "open", note }) end, "external-link"),
+  }) }, { ui.label({ key = "text", text = reading.text, maxWidth = 590, maxLines = 400 }) }
+end
+
+local function tabBar()
+  return ui.row({ gap = 4, align = "center" }, {
+    tabButton("Reminders", "reminders"),
+    tabButton("Search", "search"),
+    ui.spacer({ flexGrow = 1 }),
+    ui.label({ text = (state.pending or 0) > 0 and `Transcribing {state.pending}…` or "", fontSize = 12,
+      color = "primary" }),
+    ui.button({ glyph = "close", onClick = "onClose" }),
+  })
+end
+
+local function searchView()
+  return { tabBar(), ui.input({ key = "query", value = query, placeholder = "Search notes and reminders",
+    focus = true, onChange = function(v)
+      query = v
+      runSearch()
+    end }) }, searchList()
+end
+
+local function remindersView()
+  return { tabBar(), ui.row({ key = "add", gap = 6, align = "center" }, {
+    ui.input({ key = `new-{drafts}`, value = draft, placeholder = "call mom tomorrow at 8:30", flexGrow = 1,
+      focus = editing == nil, onChange = function(v) draft = v end, onSubmit = add }),
+    ui.button({ text = "Add", glyph = "plus", variant = "primary", onClick = add }),
+  }) }, reminderList()
+end
+
 render = function()
-  local children, list
-  if reading ~= nil then
-    local note = reading.note
-    children = { ui.row({ gap = 8, align = "center" }, {
-      iconButton("arrow-left", "Back", function()
-        reading = nil
-        render()
-      end),
-      ui.label({ text = note, fontWeight = "bold", flexGrow = 1, maxLines = 1 }),
-      playButton(note),
-      ui.button({ text = "Open file", glyph = "external-link", variant = "outline", controlSize = "sm",
-        onClick = function() call({ "open", note }) end }),
-    }) }
-    list = { ui.label({ key = "text", text = reading.text, maxWidth = 590, maxLines = 400 }) }
-  else
-    children = { ui.row({ gap = 4, align = "center" }, {
-      tabButton("Reminders", "reminders"),
-      tabButton("Search", "search"),
-      ui.spacer({ flexGrow = 1 }),
-      ui.label({ text = (state.pending or 0) > 0 and `Transcribing {state.pending}…` or "", fontSize = 12,
-        color = "primary" }),
-      ui.button({ glyph = "close", onClick = "onClose" }),
-    }) }
-    if tab == "search" then
-      table.insert(children, ui.input({ key = "query", value = query, placeholder = "Search notes and reminders",
-        focus = true, onChange = function(v)
-          query = v
-          runSearch()
-        end }))
-      list = searchList()
-    else
-      table.insert(children, ui.row({ key = "add", gap = 6, align = "center" }, {
-        ui.input({ key = `new-{drafts}`, value = draft, placeholder = "call mom tomorrow at 8:30", flexGrow = 1,
-          focus = editing == nil, onChange = function(v) draft = v end, onSubmit = add }),
-        ui.button({ text = "Add", glyph = "plus", variant = "primary", onClick = add }),
-      }))
-      list = reminderList()
-    end
-  end
+  local view = reading ~= nil and transcriptView or tab == "search" and searchView or remindersView
+  local children, list = view()
   if player.note ~= "" then table.insert(children, playerCard()) end
   local err = (state.error or "") ~= "" and state.error or feedback
   if err ~= "" then
@@ -407,7 +420,7 @@ render = function()
   panel.render(ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, children))
 end
 
-noctalia.state.watch(STATE_KEY, function(value)
+noctalia.state.watch(shared.NOTES, function(value)
   if type(value) ~= "table" then return end
   state = value
   -- the time left changes every minute: not under someone typing (Save and Cancel draw it)
@@ -416,7 +429,7 @@ noctalia.state.watch(STATE_KEY, function(value)
   render()
 end)
 
-noctalia.state.watch(PLAYER_KEY, function(value)
+noctalia.state.watch(shared.PLAYER, function(value)
   local old = player
   player = type(value) == "table" and value or SILENT
   -- the time alone does not disturb someone typing
@@ -426,8 +439,8 @@ end)
 
 -- context: nothing (as it was left), "search", "reminders", "show:NOTE" or "fix:NOTE"
 function onOpen(context)
-  state = noctalia.state.get(STATE_KEY) or state
-  player = noctalia.state.get(PLAYER_KEY) or SILENT
+  state = noctalia.state.get(shared.NOTES) or state
+  player = noctalia.state.get(shared.PLAYER) or SILENT
   reading, editing, deleting, feedback, info = nil, nil, nil, "", ""
   local what, note = tostring(context or ""):match("^(%a+):?(.*)$")
   if what == "search" then
@@ -440,7 +453,7 @@ function onOpen(context)
     tab = "reminders"
     for _, r in ipairs(state.fix or {}) do
       if r.note == note then
-        editing = { id = r.id, date = r.date_input, time = r.time_input, text = r.text }
+        startEdit(r)
         break
       end
     end

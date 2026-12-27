@@ -106,7 +106,7 @@ Mod+R { spawn-sh "~/.local/bin/voice-rec toggle"; }
 
 Start with "reminder for" or "remind me to". One recording can hold several.
 
-These examples were recorded on Wednesday, March 4, 2026 at 2 PM:
+If you said these on Wednesday, March 4, 2026 at 2 PM:
 
 | Say | You get |
 |---|---|
@@ -129,14 +129,15 @@ The widget shows the next reminder and the time left, such as `3D`, `5H` or `45M
 
 ### In the panel
 
-- **Reminders:** type a new one, tick one off, edit it or delete it. They're grouped into today, this week and later.
-- **Search:** find words in every transcript and reminder, then read or play the recording.
+Add, tick off, edit and delete reminders in the Reminders tab. They're grouped into today, this week and later.
+
+The Search tab looks through every transcript and reminder, and you can read or play a recording from there.
 
 <!-- Screenshot 3 goes here: docs/panel.webp -->
 
 <!-- Screenshot 4 goes here: docs/search.webp -->
 
-When a reminder's time comes, a notification has a button to mark it as done.
+You get a notification when a reminder is due, with a button to mark it as done.
 
 <!-- Screenshot 5 goes here: docs/notification.webp -->
 
@@ -150,7 +151,7 @@ When a reminder's time comes, a notification has a button to mark it as done.
 | `voice-rec status` | Shows if a recording is running, and its file |
 | `voice-rec open` | Opens the recordings folder |
 
-If the microphone is muted, it's unmuted for the recording and muted again after. If you change it during the recording, it's left alone.
+A muted microphone is unmuted while you record, then muted again. If you mute it yourself during the recording, it stays how you left it.
 
 In the next table, `NOTE` is a recording's name, such as `2026-03-05_14-30-00`. `ID` is the code that `voice-notes reminders` shows.
 
@@ -233,7 +234,7 @@ VOICE_REC_DIR=/home/you/Recordings
 | `systemd` | Optional. Keeps transcription running if the bar restarts |
 | `ghostty` | Optional. Opens transcripts if your text editor runs in a terminal |
 
-The scripts were used with Noctalia 5.6.0 and Python 3.14. The tests also pass on Python 3.12. Older versions are untested.
+I use it with Noctalia 5.6.0 and Python 3.14. The tests also pass on Python 3.12. I haven't tried older versions.
 
 ## Your data
 
@@ -265,10 +266,10 @@ The scripts were used with Noctalia 5.6.0 and Python 3.14. The tests also pass o
 
 - English only. The model, the transcription setting and the reminder phrases are all English.
 - Reminders don't repeat. "Every Friday" sets the next Friday and says so.
-- Notifications for reminders only come while Noctalia is running. One that was due while it was off comes when it starts.
+- You only get reminder notifications while Noctalia is running. If one came due while it was off, you get it when Noctalia starts.
 - whisper.cpp can mishear words, so check the date in the notification.
-- Exam, assignment, game and work are the only types, and are set in the code.
-- Only used on an Arch-based system.
+- The only types are exam, assignment, game and work. Adding one means changing the code.
+- I've only used it on an Arch-based system.
 
 ## Tests
 

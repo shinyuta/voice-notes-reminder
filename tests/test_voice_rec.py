@@ -150,6 +150,16 @@ class Recorder(unittest.TestCase):
         self.rec("stop")
         self.assertFalse(self.muted())
 
+    def test_mute_changes_are_noticed_without_pactl(self):
+        self.program("pactl", "#!/bin/sh\n")                 # it ends at once
+        self.muted(True)
+        self.rec("start")
+        self.muted(True)
+        time.sleep(1.2)
+        self.muted(False)
+        self.rec("stop")
+        self.assertFalse(self.muted())
+
     def test_recorder_does_not_start(self):
         self.touch("refuse")
         self.muted(True)

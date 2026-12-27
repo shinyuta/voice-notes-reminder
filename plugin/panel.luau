@@ -6,6 +6,8 @@
 local shared = require("./shared.luau")
 
 local MAX_ROWS = 60              -- drawing is on a time budget
+local TYPING_MS = 100            -- the search waits until nothing was typed for one or two of these
+local IDLE_MS = 60000
 
 local BIN = shared.findHelper()
 local SILENT = { note = "", title = "", paused = false, position = 0, length = 0 }
@@ -14,6 +16,7 @@ local state = noctalia.state.get(shared.NOTES) or {}
 local player = noctalia.state.get(shared.PLAYER) or SILENT
 local tab = "reminders"          -- reminders | search
 local query, asked = "", 0       -- the search box; number of the latest search
+local typing = 0                 -- how many more ticks of update() to wait before searching
 local found = { total = 0, results = {} }
 local reading = nil              -- { note, text }: the transcript being shown
 local editing = nil              -- { id, date, time, text }: the reminder being edited
@@ -46,6 +49,21 @@ local function runSearch()
     local good, data = pcall(noctalia.json.decode, out)
     if good and type(data) == "table" then found = data end
   end)
+end
+
+-- Each search starts a program that reads the transcripts: not one for every letter.
+local function searchSoon()
+  typing = 2
+  noctalia.setUpdateInterval(TYPING_MS)
+end
+
+function update()
+  if typing == 0 then return end
+  typing -= 1
+  if typing == 0 then
+    noctalia.setUpdateInterval(IDLE_MS)
+    runSearch()
+  end
 end
 
 local function read(note)
@@ -298,7 +316,7 @@ local function resultCard(r)
   local head = r.when
   local glyph, glyphColor = "microphone", "on_surface_variant"
   if r.kind == "reminder" then glyph, glyphColor = shared.reminderIcon(r.overdue, "bell", "primary") end
-  if r.kind == "reminder" then head = `Reminder · {r.when}` .. (r.done and " · done" or "") end
+  if r.kind == "reminder" then head = `Reminder · {r.when}` .. (r.done and " · done" or r.overdue and " · overdue" or "") end
   local body = r.snippet
   if r.state ~= "done" then
     body = STATES[r.state] or r.state
@@ -392,7 +410,7 @@ local function searchView()
   return { tabBar(), ui.input({ key = "query", value = query, placeholder = "Search notes and reminders",
     focus = true, onChange = function(v)
       query = v
-      runSearch()
+      searchSoon()
     end }) }, searchList()
 end
 
@@ -423,17 +441,12 @@ end
 noctalia.state.watch(shared.NOTES, function(value)
   if type(value) ~= "table" then return end
   state = value
-  -- the time left changes every minute: not under someone typing (Save and Cancel draw it)
-  if editing ~= nil and (state.error or "") == "" then return end
   if tab == "search" then runSearch() end
   render()
 end)
 
 noctalia.state.watch(shared.PLAYER, function(value)
-  local old = player
   player = type(value) == "table" and value or SILENT
-  -- the time alone does not disturb someone typing
-  if editing ~= nil and old.note == player.note and old.paused == player.paused then return end
   render()
 end)
 

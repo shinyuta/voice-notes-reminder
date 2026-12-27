@@ -15,11 +15,11 @@ PLUGIN = os.path.join(os.path.dirname(HERE), "plugin")
 
 
 def to_lua(source):
-    """Luau as plain Lua, for the two things the plugin uses that Lua lacks: `text {value}` and +=."""
+    """Luau as plain Lua, for the two things the plugin uses that Lua lacks: `text {value}` and += (or -=)."""
     def text(m):
         parts = re.split(r"\{([^{}]*)\}", m[1])
         return "(" + " .. ".join(f"tostring({p})" if n % 2 else f"[==[{p}]==]" for n, p in enumerate(parts)) + ")"
-    source = re.sub(r"^(\s*)(\w+) \+= ", r"\1\2 = \2 + ", source, flags=re.M)
+    source = re.sub(r"^(\s*)(\w+) ([+-])= ", r"\1\2 = \2 \3 ", source, flags=re.M)
     return re.sub(r"`([^`\n]*)`", text, source)
 
 
@@ -130,8 +130,25 @@ class PanelIcon(unittest.TestCase):
         found = {"total": 4, "results": [result(overdue=True), result(), result(done=True),
                                          result(kind="note", note="2026-01-10_09-00-00")]}
         out = run("panel.luau", f"set('notes', {lua(state([], [LATE]))}) replies.search = {lua(found)} "
-                  "onOpen('search') print(icons())")
-        self.assertEqual(out, ["alarm:error bell:primary bell:primary microphone:on_surface_variant"])
+                  "onOpen('search') print(icons()) print(words())")
+        self.assertEqual(out[0], "alarm:error bell:primary bell:primary microphone:on_surface_variant")
+        self.assertEqual([w for w in out[1].split("|") if "Today" in w], [
+            "Reminder · Today · overdue", "Reminder · Today", "Reminder · Today · done", "Today"])
+
+    def test_searches_once_the_typing_stops(self):
+        out = run("panel.luau", "onOpen('search') calls = {}\n"
+                  "local function type(v) all('input')[1].props.onChange(v) end\n"
+                  "local function show() print(#calls .. ' ' .. (calls[1] or '')) end\n"
+                  "type('d') update() type('de') update() type('den') show() update() show() update() show()\n"
+                  "update() show() print(interval)")
+        self.assertEqual(out, ["0 ", "0 ", "1 search --json den", "1 search --json den", "60000"])
+
+    def test_others_change_while_one_is_edited(self):
+        out = run("panel.luau", f"set('notes', {lua(state([CALL, EXAM]))}) click('Edit · Tue, Jan 13, 2026, all day') "
+                  "all('input')[4].props.onChange('Call dad') print(icons())\n"
+                  f"set('notes', {lua(state([CALL], [LATE_EXAM]))}) print(icons())\n"
+                  "print(all('input')[4].props.value) click('Save') print(calls[1])")
+        self.assertEqual(out, ["school:tertiary", "alarm:error", "Call dad", "edit a 1/13/2026  Call dad"])
 
     def test_buttons_of_an_overdue_one(self):
         out = run("panel.luau", f"set('notes', {lua(state([], [LATE]))}) click('Done') "

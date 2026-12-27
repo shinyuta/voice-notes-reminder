@@ -1475,6 +1475,16 @@ def is_late(r, now):
     return at <= now.timestamp() if at is not None else r["date"] < now.date().isoformat()
 
 
+def state_of(r, now):
+    """"done", "fix" (it has a problem or no date), "overdue" or "coming". The lists, the icons
+    and the search all go by this."""
+    if r.get("done"):
+        return "done"
+    if r.get("problem") or not r.get("date"):
+        return "fix"
+    return "overdue" if is_late(r, now) else "coming"
+
+
 # Types of reminder, by a whole word (or its plural) in the text. With several,
 # the first in this list counts. Work is last, as it is often just a verb ("work on
 # the assignment"), and has no plural ("see if it works").
@@ -1603,17 +1613,16 @@ def describe(r, now=None):
 def overview(reminders, now):
     """What the bar shows: the next reminder, how many share its day, and how
     many are overdue or need fixing."""
-    open_ = [r for r in reminders if not r.get("done")]
-    fix = [r for r in open_ if r.get("problem") or not r.get("date")]
-    # on the same day, those with a time go first
-    dated = sorted((r for r in open_ if r not in fix),
-                   key=lambda r: (r["date"], r.get("time") or "99", r.get("created", "")))
-    late = [r for r in dated if is_late(r, now)]
-    coming = [r for r in dated if r not in late]
+    by_state = {"done": [], "fix": [], "overdue": [], "coming": []}
+    for r in reminders:
+        by_state[state_of(r, now)].append(r)
+    for state in ("overdue", "coming"):                      # on the same day, those with a time go first
+        by_state[state].sort(key=lambda r: (r["date"], r.get("time") or "99", r.get("created", "")))
+    coming = by_state["coming"]
     nxt = coming[0] if coming else None
     return {"next": nxt, "label": label(nxt, now) if nxt else "",
             "more": sum(r["date"] == nxt["date"] for r in coming) - 1 if nxt else 0,
-            "overdue": late, "fix": fix, "coming": coming}
+            "overdue": by_state["overdue"], "fix": by_state["fix"], "coming": coming}
 
 
 def alert_due(now):
@@ -1788,6 +1797,7 @@ def search(query, limit=100):
     for r in sorted(reminders, key=lambda r: r.get("date") or "9999", reverse=True):
         if r["id"] in hits:
             found.append({"kind": "reminder", "id": r["id"], "note": r["note"], "done": bool(r.get("done")),
+                          "overdue": state_of(r, now) == "overdue",
                           "when": label(r, now) if r.get("date") else "Needs fixing",
                           "snippet": snippet(r["text"], match(r["text"], terms) or 0), "state": "done"})
     for note, done in notes:
@@ -1831,7 +1841,7 @@ def snapshot():
         def row(r):
             d = datetime.date.fromisoformat(r["date"]) if r.get("date") else None
             return {"id": r["id"], "text": r["text"], "note": r["note"], "done": bool(r.get("done")),
-                    "problem": r.get("problem") or "", "heard": r.get("heard") or "",
+                    "overdue": state_of(r, now) == "overdue", "problem": r.get("problem") or "", "heard": r.get("heard") or "",
                     "label": label(r, now) if d else "",
                     "kind": kind_of(r["text"]) or "reminder" if d else "",
                     "relative": relative_label(r, now) if d else "", "exact": exact_label(r) if d else "",

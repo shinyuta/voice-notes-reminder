@@ -18,6 +18,7 @@ FILES=(
     "bin/voice-rec|$BIN/voice-rec|755"
     "bin/voice-notes|$BIN/voice-notes|755"
     "plugin/plugin.toml|$PLUGIN/plugin.toml|644"
+    "plugin/shared.luau|$PLUGIN/shared.luau|644"
     "plugin/service.luau|$PLUGIN/service.luau|644"
     "plugin/widget.luau|$PLUGIN/widget.luau|644"
     "plugin/panel.luau|$PLUGIN/panel.luau|644"

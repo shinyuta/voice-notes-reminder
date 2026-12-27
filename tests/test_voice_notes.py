@@ -443,6 +443,33 @@ class Overview(Base):
             o = self.v.overview(self.store(*items), NOW)
             self.assertEqual((o["next"], o["overdue"], o["fix"], o["more"]), (None, [], [], 0))
 
+    def test_state_of_a_reminder(self):
+        for r, state in (
+                ({"date": "2026-01-10", "time": "09:01"}, "coming"), ({"date": "2026-01-10", "time": "09:00"}, "overdue"),
+                ({"date": "2026-01-10"}, "coming"), ({"date": "2026-01-09"}, "overdue"),
+                ({"date": "2026-01-09", "done": True}, "done"), ({"date": None, "done": True}, "done"),
+                ({"date": None}, "fix"), ({"date": "2026-01-09", "problem": "no"}, "fix")):
+            self.assertEqual(self.v.state_of(r, NOW), state, r)
+
+    def test_overdue_until_it_is_moved_done_or_removed(self):
+        def overdue():
+            rows = self.v.snapshot()
+            listed = {r["id"]: r["overdue"] for key in ("fix", "overdue", "coming", "done") for r in rows[key]}
+            self.assertEqual(listed, {r["id"]: r["overdue"] for r in self.v.search("call")["results"]})
+            return listed
+        old = ("2026-01-09", "call")
+        self.store(old, ("2099-01-01", "call later"), (None, "call"))
+        self.assertEqual(overdue(), {"r0": True, "r1": False, "r2": False})
+        self.v.change("r0", done=True)
+        self.assertFalse(overdue()["r0"])
+        self.v.change("r0", done=False)
+        self.assertTrue(overdue()["r0"])
+        self.v.edit("r0", "1/1/2099", "call")
+        self.assertFalse(overdue()["r0"])
+        self.store(old)
+        self.v.delete("r0")
+        self.assertEqual(overdue(), {})
+
     def test_label_has_the_year_when_it_differs(self):
         self.assertEqual(self.v.day_label("2027-03-05", TODAY), "Mar 5, 2027")
 

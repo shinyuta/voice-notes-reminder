@@ -1,10 +1,13 @@
 --!nonstrict
--- The next reminder: bell, time left ("3D", "5H", "45M"), text. Overdue reminders and ones that need
--- fixing show as counts in front; with nothing coming up the oldest overdue
--- one is shown instead, and with no reminders at all only a quiet bell.
+-- The next reminder: bell, time left ("3D", "5H", "45M"), text. While any are overdue, an alarm clock and
+-- their number are in place of the bell; with nothing coming up the oldest overdue
+-- one is shown instead, and with no reminders at all only a quiet bell. Ones that need
+-- fixing show as a count in front.
 -- None means all day today (voice-notes' bar_label); the tooltip has the dates. Text
 -- longer than SHOWN letters scrolls, the time left stays put. While a recording
 -- is played there is a sign for that in front. Click: the panel.
+
+local shared = require("./shared.luau")
 
 local STATE_KEY = "notes"
 local PLAYER_KEY = "player"
@@ -72,8 +75,7 @@ local function draw()
       table.insert(children, ui.label({ text = tostring(n), color = color, maxLines = 1 }))
     end
   end
-  local function reminder(glyph, color, r, more)
-    count(glyph, color)
+  local function reminder(color, r, more)
     if vertical then return end
     local before = r.bar ~= "" and r.bar .. " · " or ""
     local after = more > 0 and `  +{more}` or ""
@@ -99,15 +101,16 @@ local function draw()
   if #fix > 0 then
     count("alert-triangle", "error", #fix)
   end
+  local color = nxt == nil and "on_surface_variant" or nxt.today and "primary" or "on_surface"
+  local glyph, glyphColor = shared.reminderIcon(#overdue > 0, "bell", color)
   if nxt ~= nil then
-    if #overdue > 0 then
-      count("alarm", "error", #overdue)
-    end
-    reminder("bell", nxt.today and "primary" or "on_surface", nxt, state.more or 0)
+    count(glyph, glyphColor, #overdue > 0 and #overdue or nil)
+    reminder(color, nxt, state.more or 0)
   elseif #overdue > 0 then
-    reminder("alarm", "error", overdue[1], #overdue - 1)
+    count(glyph, glyphColor)
+    reminder(glyphColor, overdue[1], #overdue - 1)
   elseif #fix == 0 then
-    count("bell", "on_surface_variant")
+    count(glyph, glyphColor)
   end
 
   barWidget.render((vertical and ui.column or ui.row)({ gap = 6, align = "center" }, children))

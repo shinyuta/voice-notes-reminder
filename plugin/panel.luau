@@ -3,6 +3,8 @@
 -- a view of one transcript, and above them the recording being played. Every action is a call to the voice-notes script;
 -- the lists come back through service.luau's state.
 
+local shared = require("./shared.luau")
+
 local STATE_KEY = "notes"
 local MAX_ROWS = 60              -- drawing is on a time budget
 
@@ -133,10 +135,11 @@ local KINDS = {
   reminder = { text = "Reminder", glyph = "bell", color = "on_surface_variant" },
 }
 
-local function kindSign(kind)
-  return ui.row({ gap = 4, align = "center", paddingH = 7, paddingV = 1, radius = 7, fill = kind.color .. "/0.16" }, {
-    ui.glyph({ name = kind.glyph, size = 12, color = kind.color }),
-    ui.label({ text = kind.text, fontSize = 11, fontWeight = "bold", color = kind.color }),
+local function kindSign(kind, overdue)
+  local glyph, color = shared.reminderIcon(overdue, kind.glyph, kind.color)
+  return ui.row({ gap = 4, align = "center", paddingH = 7, paddingV = 1, radius = 7, fill = color .. "/0.16" }, {
+    ui.glyph({ name = glyph, size = 12, color = color }),
+    ui.label({ text = kind.text, fontSize = 11, fontWeight = "bold", color = color }),
   })
 end
 
@@ -164,7 +167,7 @@ local function reminderCard(r, color)
   local problem = r.problem ~= ""
   -- Done ones keep their date; the others say how long, with the date on the pencil.
   local when = {}
-  if KINDS[r.kind] ~= nil then table.insert(when, kindSign(KINDS[r.kind])) end
+  if KINDS[r.kind] ~= nil then table.insert(when, kindSign(KINDS[r.kind], r.overdue)) end
   if (r.hours or "") ~= "" and not r.done then          -- a done one's label has it
     table.insert(when, ui.label({ text = r.hours, fontSize = 12, color = "on_surface" }))
   end
@@ -281,6 +284,8 @@ end
 
 local function resultCard(r)
   local head = r.when
+  local glyph, glyphColor = "microphone", "on_surface_variant"
+  if r.kind == "reminder" then glyph, glyphColor = shared.reminderIcon(r.overdue, "bell", "primary") end
   if r.kind == "reminder" then head = `Reminder · {r.when}` .. (r.done and " · done" or "") end
   local body = r.snippet
   if r.state ~= "done" then
@@ -288,8 +293,7 @@ local function resultCard(r)
     if r.state == "failed" and r.snippet ~= "" then body = `{body}: {r.snippet}` end
   end
   local buttons = {
-    ui.glyph({ name = r.kind == "reminder" and "bell" or "microphone", size = 16,
-      color = r.kind == "reminder" and "primary" or "on_surface_variant" }),
+    ui.glyph({ name = glyph, size = 16, color = glyphColor }),
     ui.column({ gap = 2, flexGrow = 1, align = "stretch" }, {
       ui.label({ text = head, fontSize = 12, color = "on_surface_variant" }),
       ui.label({ text = body, maxLines = 3, maxWidth = 450,

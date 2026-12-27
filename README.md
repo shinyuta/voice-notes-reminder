@@ -123,7 +123,7 @@ If you said these on Wednesday, March 4, 2026 at 2 PM:
 
 ### On the bar
 
-The widget shows the next reminder and the time left, such as `3D`, `5H` or `45M`. Overdue reminders and ones that need fixing are counted in front. Click it to open the panel.
+The widget shows the next reminder and the time left, such as `3D`, `5H` or `45M`. While any are overdue, the bell is replaced by an alarm clock and how many there are. Reminders that need fixing are counted in front. Click it to open the panel.
 
 <img src="docs/bar.webp" width="174" alt="Bar widget showing a work shift in 12 hours">
 
@@ -281,7 +281,7 @@ From the repository's folder:
 python3 -m unittest discover -s tests
 ```
 
-They use a temporary folder, not your recordings or reminders. The playback tests need `mpv` and `ffmpeg`, make no sound, and are skipped without them.
+They use a temporary folder, not your recordings or reminders. The playback tests need `mpv` and `ffmpeg` and make no sound. The plugin tests need `lua`. Each is skipped without them.
 
 ## Uninstall
 

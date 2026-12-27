@@ -1,0 +1,2008 @@
+#!/usr/bin/env python3
+"""voice-notes: transcripts, spoken reminders and search for voice-rec recordings.
+
+  voice-notes add FILE           queue a recording and transcribe it in the background
+                                 (voice-rec does this for every recording it saves)
+  voice-notes missing            list recordings that have no transcript
+  voice-notes transcribe-missing queue all of those
+  voice-notes retry NOTE         try a failed or silent recording again
+  voice-notes search [WORDS]     search notes and reminders (no words: list everything)
+  voice-notes reminders          list the reminders
+  voice-notes remind WORDS       add a reminder: voice-notes remind call mom tomorrow at 8:30
+  voice-notes done|undo|delete ID
+  voice-notes delete-recording NOTE    move the recording and its transcript to the trash
+  voice-notes edit ID WHEN TEXT  WHEN is a date, a time or both; or apart:
+  voice-notes edit ID DATE TIME TEXT   (an empty TIME: all day)
+  voice-notes play NOTE          play the recording, without a window; the panel and the
+                                 bar show it. Another one that is playing stops
+  voice-notes pause|stop         pause or go on / stop playing
+  voice-notes open NOTE          open the transcript
+  voice-notes panel              open the panel at the search
+  voice-notes show|fix NOTE      ... at a transcript / at a reminder that needs fixing
+  voice-notes show-reminder ID   ... at the reminders
+  voice-notes watch              a JSON line on every change (the bar plugin); also
+                                 gives the notification when a reminder's time comes
+
+NOTE is a recording's name, e.g. 2026-03-05_14-30-00.
+
+Transcripts: NOTE.txt next to NOTE.ogg in ~/Music/Recordings ($VOICE_REC_DIR).
+The audio is only ever read (or moved to the trash, by delete-recording), and an
+existing .txt is never overwritten.
+Reminders and the queue: ~/.local/share/voice-notes/{reminders,status}.json
+($VOICE_NOTES_DIR).
+
+A recording with reminders is listed only as those: see search(). Playback is an
+mpv without window or configuration, controlled over $XDG_RUNTIME_DIR/voice-notes/
+player.sock. It ends with the recording, or when the bar exits.
+
+Transcription is whisper.cpp (whisper-cli) on this computer with the model
+~/.local/share/whisper-models/ggml-small.en-q5_1.bin ($VOICE_NOTES_MODEL);
+nothing is sent anywhere.
+
+Reminders are spoken as "reminder for <when> <text>" or "remind me to <text>
+<when>", as often as wanted in one recording, or typed in the panel. A sentence that
+just says a type and a day counts, too: "Work on Sunday at 8" (see plain()). <when> is
+read the way people say it, and what is missing is filled in (see "dates and
+times" below). What cannot be used, like February 30, gives a spoken reminder a
+"problem" and no date, to be fixed in the panel; a typed one is not accepted.
+
+A reminder has a "date", and a "time" (24-hour, local) if one was given, and an "end"
+if that was a range, like 8am to 4pm (the next day's if it is not after "time"). With a
+time there is a notification at that moment, or as soon as the bar runs again;
+without one it is on the bar all day.
+
+A reminder that mentions a game, exam, assignment or work is of that type. This is read
+from its text whenever it is shown (kind_of), not stored, so it holds for every
+reminder however it was made. The panel lists what is coming up by GROUPS.
+"""
+import array
+import calendar
+import contextlib
+import datetime
+import fcntl
+import json
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+
+HOME = os.path.expanduser("~")
+DIR = os.environ.get("VOICE_REC_DIR", f"{HOME}/Music/Recordings")
+DATA = os.environ.get("VOICE_NOTES_DIR", f"{HOME}/.local/share/voice-notes")
+MODEL = os.environ.get("VOICE_NOTES_MODEL", f"{HOME}/.local/share/whisper-models/ggml-small.en-q5_1.bin")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/voice-rec-{os.getuid()}"
+REMINDERS = f"{DATA}/reminders.json"
+STATUS = f"{DATA}/status.json"      # recordings that are queued, failed or silent
+PLAYER = f"{RUN}/voice-notes/player.sock"
+MPV = ["mpv", "--no-config", "--load-scripts=no", "--ytdl=no", "--no-terminal", "--vid=no", "--force-window=no",
+       "--idle=yes", "--audio-client-name=Voice Notes"]
+APP = "Voice Notes"
+SILENCE_DB = -50                    # loudest 0.1 s below this: nothing was said
+QUIET_DB = -35                      # below this, a lone stock phrase is whisper imagining things
+STOCK = {"you", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "okay", "so"}
+
+
+class Problem(Exception):
+    """Something to tell the user."""
+
+
+# ---- dates and times, as people say them ------------------------------------------
+#
+# The only place where dates and times are understood. "now" is always passed in,
+# as local time. read_when() finds the parts of a phrase, resolve() turns them
+# into a moment, and understand() / read_field() do both for a sentence / for the
+# panel's date box.
+#
+# What is missing is filled in: no date is today, no year this year, no month this
+# month, no day the 1st; without AM or PM it is whichever comes next. If that has
+# already passed, it moves on to the next time it comes round and "moved" says so.
+# Only what cannot be moved (a full date in the past) or does not exist (February
+# 30) is a problem. A date without a time is for the whole day.
+
+MONTHS = {}
+for _n, _names in enumerate(("january jan", "february feb", "march mar", "april apr", "may", "june jun",
+                             "july jul", "august aug", "september sept sep", "october oct",
+                             "november nov", "december dec"), 1):
+    for _name in _names.split():
+        MONTHS[_name] = _n
+MONTH_NAMES = "January February March April May June July August September October November December".split()
+WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+WEEKDAY = {w: i for i, w in enumerate(WEEKDAYS)}
+WEEKDAY.update(mon=0, tue=1, tues=1, wed=2, weds=2, thu=3, thur=3, thurs=3, fri=4, sat=5, sun=6)
+DAYS = {"today": 0, "tonight": 0, "yesterday": -1}
+DAYS.update(dict.fromkeys("tomorrow tomorow tommorow tommorrow tmrw tmr tmw".split(), 1))
+UNITS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve thirteen "
+                                    "fourteen fifteen sixteen seventeen eighteen nineteen".split(), 1)}
+ORDINALS = {w: i for i, w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth "
+                                       "eleventh twelfth thirteenth fourteenth fifteenth sixteenth "
+                                       "seventeenth eighteenth nineteenth twentieth".split(), 1)}
+ORDINALS["thirtieth"] = 30
+UNITS.update({w: n for w, n in ORDINALS.items() if n < 20})
+TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+        "ninety": 90}
+WHOLE_TENS = {"twentieth": 20, "thirtieth": 30}
+SPANS = {}                                  # unit: (seconds, days, months)
+for _names, _span in (("second seconds sec secs", (1, 0, 0)), ("minute minutes min mins", (60, 0, 0)),
+                      ("hour hours hr hrs", (3600, 0, 0)), ("day days", (0, 1, 0)), ("week weeks wk wks", (0, 7, 0)),
+                      ("month months", (0, 0, 1)), ("year years", (0, 0, 12))):
+    SPANS.update(dict.fromkeys(_names.split(), _span))
+SHORT_SPANS = {"m": (60, 0, 0), "h": (3600, 0, 0), "d": (0, 1, 0), "w": (0, 7, 0)}      # "2h", "30m"
+PARTS = {"morning": (9, 12), "afternoon": (15, 18), "evening": (18, 24), "night": (20, 24)}   # default hour, end
+AT = {"at", "by", "around"}
+GLUE = {"on", "the", "for", "um", "uh", "er", "date"}
+# After these, a date or time belongs to the text: "until 5pm", "my Friday shift"
+BLOCK = set("until till til since from before after than between to through the a an my our your his her their its "
+            "last about of or".split())
+# After a bare number, these show that it was a time: "at 8 with Bob", not "at 8 Main Street"
+FOLLOW = {*"with for to in and about before after if when on because sharp at by this next".split(), *DAYS, *WEEKDAY}
+NOT_A_DATE = set("inch inches in cup cups mile miles teaspoon teaspoons tsp tablespoon tablespoons tbsp pound pounds "
+                 "lb lbs of ton full empty scale size".split())          # "3/4 inch"
+NOT_A_DAY = set("grade grader floor time place one anniversary birthday street avenue ave century edition round "
+                "day week month quarter period inning attempt draft version chapter amendment".split())    # "the 5th grade"
+TOKEN = re.compile(r"(?<!\d)[12],\d{3}(?!\d)|\d+|[a-z]+", re.I)
+GAP = re.compile(r"[\s,.:/'’@–—-]*\Z")       # what may stand between the parts of a date
+EXAMPLES = 'Try "tomorrow 8:30am", "friday at noon" or "in 20 minutes".'
+
+
+class Words:
+    """The words and numbers of a text, with their positions."""
+
+    def __init__(self, text, start=0):
+        self.text, self.start = text, start
+        self.base = -1                      # the word a phrase starts at: anything may stand before it
+        # "5th": the ending belongs to the number
+        out = []
+        for m in TOKEN.finditer(text, start):
+            tok = (m.group().lower().replace(",", ""), m.start(), m.end())
+            if tok[0] in ("st", "nd", "rd", "th") and out and out[-1][0].isdigit() and out[-1][2] == tok[1]:
+                out[-1] = (out[-1][0], out[-1][1], tok[2])
+            else:
+                out.append(tok)
+        self.t = out
+
+    def word(self, i):
+        """Word i, or "" at the end or when other characters come before it."""
+        return self.t[i][0] if 0 <= i < len(self.t) and (i == self.base or GAP.match(self.gap(i))) else ""
+
+    def gap(self, i):
+        """The characters before word i (or after the last one)."""
+        return self.text[self.t[i - 1][2] if i else self.start:self.t[i][1] if i < len(self.t) else None]
+
+    def end(self, i):
+        """Text position after the first i words."""
+        return self.t[i - 1][2] if i else self.start
+
+    def joined(self, i):
+        """Word i follows the previous one with only spaces or a hyphen between."""
+        return bool(self.word(i)) and not self.gap(i).strip(" -\n")
+
+    def attached(self, i):
+        return bool(self.word(i)) and self.gap(i) == ""
+
+    def possessive(self, i):
+        """Word i is followed by 's: "Friday's game"."""
+        return bool(re.match(r"['’]s\b", self.text[self.t[i][2]:], re.I))
+
+    def last(self, i):
+        return i >= len(self.t)
+
+    def closed(self, i):
+        """The phrase may end before word i: at the end, at punctuation, or before a word
+        that does not count things ("8 with Bob", unlike "8 people")."""
+        if self.last(i) or re.search(r"[,;!?\n–—:]|\.(?=\s|$)", self.gap(i)):
+            return True
+        w = self.t[i][0]
+        return w in FOLLOW and not (w == "to" and self.number(i + 1))
+
+    def ordinal(self, i):
+        w = self.word(i)
+        return w in ORDINALS or w.isdigit() and not self.text[self.t[i][1]:self.t[i][2]][-1].isdigit()
+
+    def number(self, i):
+        """(value, next i) of the number at i ("5", "fifth", "twenty-six", "oh five"), or None."""
+        w = self.word(i)
+        if w.isdigit():
+            return int(w), i + 1
+        if w in ("oh", "o", "zero") and self.word(i + 1) in UNITS and UNITS[self.word(i + 1)] < 10:
+            return UNITS[self.word(i + 1)], i + 2
+        if w in UNITS:
+            return UNITS[w], i + 1
+        if w in WHOLE_TENS:
+            return WHOLE_TENS[w], i + 1
+        if w in TENS:
+            if self.joined(i + 1) and UNITS.get(self.word(i + 1), 10) < 10:
+                return TENS[w] + UNITS[self.word(i + 1)], i + 2
+            return TENS[w], i + 1
+        return None
+
+    def year(self, i, numeric=False):
+        """(year, next i) at i, or None. A two-digit year counts only as '26 or in 3/5/26:
+        "March 5th 26 ..." could just as well start the reminder's text."""
+        if self.word(i) in ("of", "in"):
+            i += 1
+        w = self.word(i)
+        if w.isdigit() and len(w) == 4 and not re.match(r"\s*[ap]\.?m\b", self.text[self.t[i][2]:], re.I):
+            return (int(w), i + 1) if 1900 <= int(w) <= 2199 else None
+        if w.isdigit() and len(w) == 2 and (self.gap(i)[-1:] in ("'", "’") or numeric and
+                                            self.gap(i).strip() in ("/", "-", ".")):
+            return 2000 + int(w), i + 1
+        if w in ("two", "2") and self.word(i + 1) == "thousand":
+            i += 2
+            if self.word(i) == "and" and self.number(i + 1):
+                i += 1
+            rest = self.number(i) if self.joined(i) else None
+            return (2000 + rest[0], rest[1]) if rest and rest[0] < 100 else (2000, i)
+        if w in ("20", "19", "twenty", "nineteen"):
+            rest = self.number(i + 1) if self.joined(i + 1) else None
+            if rest and (10 <= rest[0] <= 99 or self.word(i + 1) in ("oh", "o") or
+                         len(self.word(i + 1)) == 2 and rest[0] < 10 and self.word(i + 1).isdigit()):
+                return (20 if w in ("20", "twenty") else 19) * 100 + rest[0], rest[1]
+        return None
+
+
+def spell(month, day, year=None):
+    return f"{MONTH_NAMES[month - 1]} {day}" + (f", {year}" if year else "")
+
+
+def clock(hour, minute):
+    return f"{hour % 12 or 12}:{minute:02} {'PM' if hour >= 12 else 'AM'}"
+
+
+# Each read_ function looks at word i and gives (parts found, next i) or None.
+# place: "field" (the text is nothing but a date), "lead" (right after "reminder
+# for") or "inner" (within the sentence, where more is needed to be sure).
+
+def read_numbers(w, i):
+    """A date with its year, in numbers: 3/5/2026, 03052026, 2026-03-05, three five twenty twenty-six."""
+    word = w.word(i)
+    if word.isdigit() and len(word) == 8 and 1900 <= int(word[4:]) <= 2199:       # 03052026
+        return int(word[:2]), int(word[2:4]), int(word[4:]), i + 1
+    if word.isdigit() and len(word) == 4 and w.number(i + 1) and w.number(w.number(i + 1)[1]) \
+            and w.gap(i + 1).strip() in ("-", "/"):                              # 2026-03-05
+        month, j = w.number(i + 1)
+        day, j = w.number(j)
+        return month, day, int(word), j
+    if word.isdigit() and len(word) == 4 and w.year(i + 1):                      # 0305 2026
+        year, j = w.year(i + 1)
+        return int(word[:2]), int(word[2:]), year, j
+    if a := w.number(i):                                                         # 3 5 2026, three five ...
+        b = w.number(a[1]) if ":" not in w.gap(a[1]) else None
+        found = b and w.year(b[1], numeric=w.gap(b[1] - 1).strip() in ("/", "-", "."))
+        if found:
+            return a[0], b[0], found[0], found[1]
+    return None
+
+
+def read_date(w, i, place, sure, prep):
+    """sure: it stands next to a time; prep: "on", "by" ... came before it."""
+    word, inner = w.word(i), place == "inner"
+    if not word:
+        return None
+    the = i > 0 and w.word(i - 1) == "the"
+
+    if n := read_numbers(w, i):
+        month, day, year, j = n
+        if not inner or "/" in w.gap(i + 1) or "-" in w.gap(i + 1):
+            return {"month": month, "day": day, "year": year}, j
+
+    if word in ("day",) and w.word(i + 1) == "after" and DAYS.get(w.word(i + 2)) == 1:
+        return {"offset": 2}, i + 3
+    if word in DAYS and not w.possessive(i) and not (inner and the):
+        if word == "yesterday" and inner:
+            return None
+        return {"offset": DAYS[word], **({"part": "night"} if word == "tonight" else {})}, i + 1
+
+    # Friday, this Friday, next Friday, every Friday; next week; this weekend
+    j, which = i, ""
+    if word in ("this", "next", "coming", "every", "each"):
+        which, j = word, i + 1
+        if which == "this" and w.word(j) == "coming":
+            j += 1
+    target = w.word(j)
+    if target in WEEKDAY and not w.possessive(j):
+        full = target in WEEKDAYS or target in ("tues", "weds", "thur", "thurs")
+        known = which or sure or prep and not the or place == "field" or \
+            (w.last(j + 1) or not inner if full else w.closed(j + 1) and not inner)
+        if known and not (inner and the):
+            out = {"weekday": WEEKDAY[target], "next": which == "next"}
+            if which in ("every", "each"):
+                out["repeats"] = True
+            return out, j + 1
+    if which == "next" and target in ("week", "month", "year") and not w.possessive(j):
+        return {"days": 7 * (target == "week"), "months": {"month": 1, "year": 12}.get(target, 0),
+                "week": target == "week"}, j + 1
+    if target == "weekend" and (which in ("this", "next") or the and w.closed(j + 1)) and not w.possessive(j):
+        return {"weekday": 5, "next": which == "next"}, j + 1
+    if which in ("every", "each") and target == "day":
+        return {"repeats": True}, j + 1
+
+    if word in MONTHS:                                                           # March (the) 5th (2026)
+        if inner and the or w.possessive(i):
+            return None
+        j = i + 1 + (w.word(i + 1) == "the")
+        year = w.year(i + 1)
+        if not year and (day := w.number(j)) and not re.match(r"\s*(?:[:.]\d|[ap]\.?m\b)", w.text[w.end(day[1]):], re.I):
+            year = w.year(day[1])
+            return {"month": MONTHS[word], "day": day[0], "year": year and year[0]}, year[1] if year else day[1]
+        if not inner and (year or place == "field" or w.closed(i + 1)):          # March (2026)
+            return {"month": MONTHS[word], "day": None, "year": year and year[0]}, year[1] if year else i + 1
+        return None
+
+    if a := w.number(i):
+        j = a[1] + (w.word(a[1]) == "of")
+        if w.word(j) in MONTHS and (w.joined(j) or a[1] != j):                   # 5th (of) March (2026)
+            year = w.year(j + 1)
+            return {"month": MONTHS[w.word(j)], "day": a[0], "year": year and year[0]}, year[1] if year else j + 1
+        b, sep = w.number(a[1]), w.gap(a[1]).strip() if not w.last(a[1]) else ""
+        if b and word.isdigit() and w.word(a[1]).isdigit() and (sep == "/" or place == "field" and sep in ("-", "")):
+            after = "" if w.last(b[1]) else w.t[b[1]][0]
+            good = 1 <= a[0] <= 12 and 1 <= b[0] <= 31
+            if after not in NOT_A_DATE and a != (24, i + 1) and (good and (prep or sure or w.last(b[1])) if inner else True) \
+                    and not re.match(r"[/%]", w.text[w.end(b[1]):]) and not meridiem(w, b[1]):             # 3/5
+                return {"month": a[0], "day": b[0], "year": None}, b[1]
+        if w.ordinal(a[1] - 1) and 1 <= a[0] <= 31:                              # the 15th
+            after = "" if w.last(a[1]) else w.t[a[1]][0]
+            digits = word.isdigit()
+            if w.closed(a[1]) and (not inner or prep) or sure and digits or \
+                    digits and not inner and the and after not in NOT_A_DAY:
+                return {"day": a[0], "month": None, "year": None}, a[1]
+    return None
+
+
+def meridiem(w, i):
+    """("am" or "pm", next i) at i, or None."""
+    x = w.word(i)
+    if x in ("am", "pm"):
+        return x, i + 1
+    if x in ("a", "p") and w.word(i + 1) == "m" and w.gap(i + 1).strip(" .") == "":
+        return x + "m", i + 2
+    if x in ("a", "p") and w.attached(i) and w.closed(i + 1):                    # 8p
+        return x + "m", i + 1
+    return None
+
+
+def read_time(w, i, place, sure, at):
+    """sure: it stands next to a date; at: "at", "by" ... came before it."""
+    word, inner = w.word(i), place == "inner"
+    if word in ("noon", "midday", "midnight"):
+        if at or sure or w.closed(i + 1):
+            return {"time": (0, 0, "midnight") if word == "midnight" else (12, 0, "24")}, i + 1
+        return None
+
+    j = i + (word == "a")                                                        # half past 8, ten to 9
+    minutes = {"half": 30, "quarter": 15}.get(w.word(j))
+    j = j + 1 if minutes else 0
+    if not minutes and (n := w.number(i)) and 1 <= n[0] <= 59 and (at or sure or not inner):
+        minutes, j = n[0], n[1] + (w.word(n[1]) in ("minutes", "minute"))
+    if minutes and w.word(j) in ("past", "after", "to", "till", "til") and (h := w.number(j + 1)) \
+            and 1 <= h[0] <= 12 and (word in ("half", "quarter", "a") or w.word(j) == "past" or w.closed(h[1])):
+        before = w.word(j) in ("to", "till", "til")
+        hour, end = (h[0] - 2) % 12 + 1 if before else h[0], h[1]
+        m = meridiem(w, end)
+        half = m[0] if m else None
+        if m and before and h[0] == 12:                                          # quarter to 12 pm is 11:45 am
+            half = "am" if half == "pm" else "pm"
+        return {"time": (hour, 60 - minutes if before else minutes, half)}, m[1] if m else end
+
+    if not (n := w.number(i)) or w.ordinal(n[1] - 1):
+        return None
+    if re.search(r"[$€£#]\s?$|\d[-.:/]$", w.text[:w.t[i][1]]):                   # $8, #8, 5-8
+        return None
+    hour, j = n
+    minute, exact, short = 0, word.isdigit() and len(word) == 2 and word[0] == "0", False
+    colon = False
+    if word.isdigit() and len(word) in (3, 4):                                   # 830pm, at 1430
+        if not (at or meridiem(w, j) or place == "field"):
+            return None
+        hour, minute, colon = int(word[:-2]), int(word[-2:]), True
+        exact = word[0] == "0"
+    elif not w.last(j):
+        nxt, gap = w.word(j), w.gap(j)
+        if nxt.isdigit() and len(nxt) == 2 and gap.strip() == ":" or \
+                nxt.isdigit() and len(nxt) == 2 and gap == "." and w.t[j][2] - w.t[j][1] == 2:
+            minute, colon, short, j = int(nxt), gap.strip() == ":", gap == ".", j + 1
+        elif w.joined(j) and "-" not in gap and (b := w.number(j)) and b[0] < 60 and not w.ordinal(b[1] - 1) and \
+                (len(nxt) == 2 if nxt.isdigit() else b[0] >= 10 or nxt in ("oh", "o", "zero")) and \
+                (meridiem(w, b[1]) or at and w.closed(b[1])):                    # 8 30 pm, at eight thirty
+            minute, colon, j = b[0], True, b[1]
+    half = meridiem(w, j)
+    if half:
+        j = half[1]
+    clocked = w.word(j) == "oclock" or w.word(j) == "o" and w.word(j + 1) == "clock"
+    if clocked:
+        j += 1 if w.word(j) == "oclock" else 2
+        half = half or meridiem(w, j)
+        j = half[1] if half and half[1] > j else j
+    if re.match(r"\s*[%°$€£]|\s?[-–/:]\s?\d|\.\d|['’]s\b", w.text[w.end(j):]):
+        return None
+    if half or clocked:
+        pass
+    elif colon:
+        if inner and not (at or sure or w.last(j)):
+            return None
+    elif short:
+        if not (at or sure or not inner and w.closed(j)):
+            return None
+    elif at:
+        if inner and not w.closed(j):
+            return None
+    elif not (place == "field" or (sure or not inner) and word.isdigit() and w.closed(j)):
+        return None
+    if hour > 24 or minute > 59 or hour == 24 and minute:
+        if colon and (not inner or at):
+            return {"bad": f"{w.text[w.t[i][1]:w.end(j)]} is not a time"}, j
+        return None
+    if hour == 24:
+        return {"time": (0, 0, "midnight")}, j
+    if hour > 12 or hour == 0 and not half or exact and not half:
+        return {"time": (hour, minute, "24")}, j
+    return {"time": (hour, minute, half and half[0])}, j
+
+
+def read_part(w, i, has):
+    """morning, afternoon, evening, night: after a date or time, or as "this morning", "in the morning"."""
+    word = w.word(i)
+    if word == "this" and w.word(i + 1) in PARTS:
+        return {"part": w.word(i + 1), **({} if "offset" in has else {"offset": 0})}, i + 2
+    if word == "in" and w.word(i + 1) == "the" and w.word(i + 2) in PARTS:
+        return {"part": w.word(i + 2)}, i + 3
+    if word in ("every", "each") and w.word(i + 1) in PARTS:
+        return {"part": w.word(i + 1), "repeats": True}, i + 2
+    if word in PARTS and has and not w.possessive(i):
+        return {"part": word}, i + 1
+    return None
+
+
+def read_span(w, i, place):
+    """in 20 minutes, in an hour and a half, 2 days from now, a week from Friday."""
+    start = i
+    lead_in = w.word(i) == "in"
+    i += lead_in
+    seconds = days = months = 0
+    count = 0
+    while True:
+        j = i + (count > 0 and w.word(i) == "and")
+        x = w.word(j)
+        amount = None
+        if x == "half" and w.word(j + 1) in ("a", "an"):
+            amount, j = 0.5, j + 2
+        elif x == "a" and w.word(j + 1) == "half" and count and last[0] | last[1]:     # an hour and a half
+            seconds, days, i = seconds + last[0] / 2, days + last[1] / 2, j + 2
+            continue
+        elif x == "a" and w.word(j + 1) in ("couple", "few"):
+            amount, j = 2 if w.word(j + 1) == "couple" else 3, j + 2
+            j += w.word(j) == "of"
+        elif x in ("a", "an"):
+            amount, j = 1, j + 1
+        elif (n := w.number(j)) and not (w.ordinal(n[1] - 1)):
+            amount, j = n
+            if w.word(j).isdigit() and w.gap(j) == "." and x.isdigit():          # 1.5 hours
+                amount, j = float(f"{amount}.{w.word(j)}"), j + 1
+            elif w.word(j) == "and" and w.word(j + 1) == "a" and w.word(j + 2) == "half":
+                amount, j = amount + 0.5, j + 3
+        unit = w.word(j)
+        span = SPANS.get(unit) or (SHORT_SPANS.get(unit) if w.attached(j) or place == "field" else None)
+        if amount is None or span is None or w.possessive(j):
+            break
+        last = span
+        seconds, days, months = seconds + amount * span[0], days + amount * span[1], months + amount * span[2]
+        count, i = count + 1, j + 1
+    if not count:
+        return None
+    base = None
+    if w.word(i) == "from":
+        if w.word(i + 1) == "now" or w.word(i + 1) == "today":
+            i, lead_in = i + 2, True
+        elif not seconds and (base := read_date(w, i + 1, "lead", True, True)):
+            base, i = base
+            lead_in = True
+    if not lead_in and place != "field":
+        return None
+    if seconds or days % 1 or months % 1:
+        if months:
+            return None
+        return {"seconds": seconds + days * 86400}, i
+    out = {"days": int(days), "months": int(months)}
+    if base:
+        out["base"] = base
+    return out, i
+
+
+DATE_KEYS = {"offset", "weekday", "month", "days", "seconds"}
+
+
+def dated_so_far(p):
+    return bool((DATE_KEYS | {"day"}) & p.keys())
+
+
+def read_when(w, i, place):
+    """The date and time phrase that starts at word i, its parts in any order:
+    a dict with what was found and "start" and "end" (text positions), or None."""
+    w.base = i
+    p, j, end = {}, i, None
+    while not w.last(j):
+        k, at, prep, the = j, False, False, False
+        while True:
+            x = w.word(k)
+            at = at or bool(x) and "@" in w.gap(k)
+            if x in AT or x == "about" and at:
+                at = prep = True
+            elif x == "t" and dated_so_far(p) and w.attached(k):                 # 2026-03-05T09:15
+                at = True
+            elif x in GLUE:
+                prep, the = prep or x in ("on", "for"), x == "the"
+            else:
+                break
+            k += 1
+        dated, timed = dated_so_far(p), "time" in p or "bad" in p
+        no_time = timed or the and place == "inner"                              # "the 5pm meeting"
+        got = None
+        if not dated and not timed:
+            got = read_span(w, k, place)
+        elif not dated and (s := read_span(w, k, place)) and "seconds" not in s[0]:     # at 5 in 2 days
+            got = s
+        if not got and at and not no_time:
+            got = read_time(w, k, place, dated, True)
+        if not got and not dated:
+            # the time after it makes a date sure, too
+            got = read_date(w, k, place, timed, prep)
+            if not got and place == "inner" and (d := read_date(w, k, place, True, prep)) and not w.last(d[1]):
+                t = d[1] + (w.word(d[1]) in AT)
+                got = d if read_time(w, t, place, True, t > d[1]) else None
+        elif not got and "weekday" in p and "month" not in p:                    # Friday, March 5th
+            d = read_date(w, k, place, True, True)
+            after = "" if not d or w.last(d[1]) else w.t[d[1]][0]
+            if d and d[0].get("month") and d[0].get("day") or d and d[0].get("week") or \
+                    d and d[0].get("day") and the and after not in NOT_A_DAY:            # Sunday the 14th
+                got = d
+                if d[0].get("week"):
+                    got = {"next": True}, d[1]
+        elif not got and ("month" in p or p.get("week")) and "weekday" not in p:  # March 5th, Friday
+            d = read_date(w, k, place, True, True)
+            if d and "weekday" in d[0]:
+                if p.get("week"):
+                    p = {x: v for x, v in p.items() if x not in ("days", "months", "week")}
+                    got = {**d[0], "next": True}, d[1]
+                elif w.closed(d[1]):
+                    got = d
+        if not got and not no_time and "seconds" not in p:
+            got = read_time(w, k, place, dated, at)
+        if not got and "part" not in p and "seconds" not in p:
+            got = read_part(w, k, p)
+        if not got:
+            break
+        p.update(got[0])
+        j = end = got[1]
+        if "seconds" in p:
+            break
+    w.base = -1
+    if end is None:
+        return None
+    p["start"], p["end"] = w.t[i][1] - len(re.search(r"[\s@]*\Z", w.gap(i)).group()), w.end(end)
+    if re.match(r"\.(?!\s+[A-Z])", w.text[p["end"]:]) and re.search(r"[ap]\.\s?m$", w.text[:p["end"]], re.I):
+        p["end"] += 1                                                            # the dot of "p.m."
+    return p
+
+
+def add_months(date, n):
+    """The same day n months on, or the last one if that month is shorter."""
+    years, month = divmod(date.month - 1 + n, 12)
+    return date.replace(year=date.year + years, month=month + 1,
+                        day=min(date.day, calendar.monthrange(date.year + years, month + 1)[1]))
+
+
+def moment(date, hour, minute, now):
+    """That local time as a real one. A time skipped when the clocks go forward is an
+    hour later; one that happens twice when they go back is the next to come."""
+    d = datetime.datetime.combine(date, datetime.time(hour, minute))
+    if d.timestamp() <= now.timestamp() < d.replace(fold=1).timestamp():
+        d = d.replace(fold=1)
+    return datetime.datetime.fromtimestamp(d.timestamp())
+
+
+def possible_days(p, today):
+    """The days that the date in p may mean, the most likely first."""
+    if "base" in p:
+        base = next(iter(possible_days(p["base"], today)))
+        return [add_months(base, p["months"]) + datetime.timedelta(p["days"])]
+    if "days" in p:
+        return [add_months(today, p["months"]) + datetime.timedelta(p["days"])]
+    if p.get("month") or p.get("day"):
+        month, day, year = p.get("month"), p.get("day"), p.get("year")
+        out = []
+        if month is None:                                                        # the 15th
+            for n in range(13):
+                first = add_months(today.replace(day=1), n)
+                if day <= calendar.monthrange(first.year, first.month)[1]:
+                    out.append(first.replace(day=day))
+        elif day is None:                                                        # March
+            for y in [year] if year else [today.year, today.year + 1]:
+                first = datetime.date(y, month, 1)
+                out.append(today if (y, month) == (today.year, today.month) else first)
+        elif year:
+            return [datetime.date(year, month, day)]
+        else:
+            for y in range(today.year, today.year + 9):                          # 9: for February 29th
+                with contextlib.suppress(ValueError):
+                    out.append(datetime.date(y, month, day))
+            if not out:
+                raise ValueError
+        if out[0] == today:                     # its time may have passed: then tomorrow, not next year
+            out.insert(1, today + datetime.timedelta(1))
+        return out
+    if "weekday" in p:
+        if p.get("next"):                                                        # in the next week, from Monday
+            return [today + datetime.timedelta(7 - today.weekday() + p["weekday"])]
+        first = today + datetime.timedelta((p["weekday"] - today.weekday()) % 7)
+        return [first, first + datetime.timedelta(7)]
+    first = today + datetime.timedelta(p.get("offset", 0))
+    return [first] if p.get("offset") else [first, first + datetime.timedelta(1)]
+
+
+def possible_times(p, later):
+    """[(hour, minute, days on)] that the time in p may mean, earliest first; [None] without one."""
+    part = p.get("part")
+    if "time" not in p:
+        return [(PARTS[part][0], 0, 0)] if part else [None]
+    hour, minute, half = p["time"]
+    if half == "midnight":                                                       # the end of that day
+        return [(0, 0, 1)]
+    if half == "24":
+        return [(hour, minute, 0)]
+    am, pm = (hour % 12, minute, 0), (hour % 12 + 12, minute, 0)
+    if half:
+        return [am if half == "am" else pm]
+    if part == "morning":
+        return [pm if hour == 12 else am]
+    if part == "night" and hour in (12, 1, 2, 3, 4) or part == "evening" and hour == 12:
+        return [(hour % 12, minute, 1)]
+    if part or later and hour == 12:                                             # "tomorrow at 12" is noon
+        return [pm]
+    return [am, pm]
+
+
+def resolve(p, now):
+    """The moment that the parts found by read_when mean:
+    {date, time, problem, moved} and fold: 1 for the second 1:30 when clocks go back."""
+    today = now.date()
+
+    def result(date=None, at=None, problem=None, moved=""):
+        if p.get("repeats") and not problem:
+            moved = "; ".join(filter(None, (moved, "reminders do not repeat, this is the next one")))
+        return {"date": date and date.isoformat(), "time": at and at.strftime("%H:%M"), "problem": problem,
+                "moved": moved, **({"fold": 1} if at and at.fold else {})}
+
+    if "bad" in p:
+        return result(problem=p["bad"])
+    month, day, year = p.get("month"), p.get("day"), p.get("year")
+    try:
+        if "seconds" in p:
+            d = datetime.datetime.fromtimestamp(now.timestamp() + p["seconds"])
+            if d.replace(second=0, microsecond=0).timestamp() <= now.timestamp():
+                d = datetime.datetime.fromtimestamp(d.timestamp() + 60)
+            if d.year > 2199:
+                raise OverflowError
+            return result(d.date(), d)
+        if month and not 1 <= month <= 12:
+            return result(problem=f"there is no month {month} (dates are month/day/year)")
+        days = possible_days(p, today)
+        if day and not month and "weekday" in p:                                 # Sunday the 14th: this month or next
+            days = [d for d in days[:3] if d.weekday() == p["weekday"]] or days
+        if days[0].year > 2199:
+            raise OverflowError
+    except OverflowError:
+        return result(problem="that is too far away")
+    except ValueError:
+        return result(problem="that is too far away" if not month else f"{spell(month, day, year)} does not exist")
+
+    dated = dated_so_far(p)
+    # "this evening" said during the evening: still today, but its usual hour is gone
+    if p.get("offset") == 0 and "part" in p and "time" not in p:
+        usual, end = PARTS[p["part"]]
+        if usual <= now.hour < end:
+            return result(today, moved=f"{clock(usual, 0)} has passed, so it is for the whole day")
+
+    chosen = at = None
+    for d in days:
+        for t in possible_times(p, dated and d > today):
+            if t is None:
+                if d < today:
+                    continue
+            else:
+                at = moment(d + datetime.timedelta(t[2]), t[0], t[1], now)
+                if at.timestamp() <= now.timestamp():
+                    continue
+            chosen = d
+            break
+        if chosen:
+            break
+    first = days[0]
+    if not chosen:
+        said = "yesterday" if p.get("offset") == -1 else spell(first.month, first.day, first.year)
+        if first == today:
+            said = f"{said}, {clock(at.hour, at.minute)}"
+        return result(problem=f"{said} is in the past")
+    if (month or day) and "weekday" in p and chosen.weekday() != p["weekday"]:
+        return result(problem=f"{spell(chosen.month, chosen.day, chosen.year)} is a "
+                              f"{WEEKDAYS[chosen.weekday()].title()}, not a {WEEKDAYS[p['weekday']].title()}")
+    moved = ""
+    if chosen != first and dated:
+        if first == today:
+            moved = "that time has already passed today"
+        elif month:
+            moved = f"{spell(first.month, first.day) if day else MONTH_NAMES[month - 1]} has already passed this year"
+        else:
+            moved = "that day has already passed this month"
+    elif month == 2 and day == 29 and not year and chosen.year != today.year:
+        moved = "the next February 29"
+    return result(at.date() if at else chosen, at, moved=moved)
+
+
+SENTENCE = re.compile(r"(?<![ap]\.m)(?<!\b[ap])[.!?]+(?=\s|$)|\n", re.I)
+
+
+def split_when(body, lead):
+    """What a reminder's words say about when, beyond the phrase at their start (lead, may be
+    None): (all parts, the words without those phrases, the phrases). Only the first
+    sentence is looked at, and only for what lead does not say."""
+    p = {k: v for k, v in (lead or {}).items() if k not in ("start", "end")}
+    skip = len(body) - len(LEADING.sub("", body))
+    m = SENTENCE.search(body, skip)
+    w = Words(body[:m.start()] if m else body, skip)
+    found, i = [], 0
+    while not w.last(i):
+        before = w.t[i - 1][0] if i else ""
+        blocked = before in BLOCK or before.isdigit() and re.fullmatch(r"\s?[-–]\s?", w.gap(i))
+        q = None if blocked or w.word(i) == "for" and w.word(i + 1) == "the" else read_when(w, i, "inner")
+        if q:
+            found.append(q)
+            while not w.last(i) and w.t[i][1] < q["end"]:
+                i += 1
+        else:
+            i += 1
+
+    def has_date(x):
+        return bool((DATE_KEYS | {"day", "repeats"}) & x.keys())
+
+    def has_time(x):
+        return bool({"time", "seconds", "bad"} & x.keys())
+    used = []
+    if not has_date(p) and not has_time(p):
+        used = [q for q in found if has_date(q) and has_time(q)][:1]
+    if not used:
+        if not has_date(p):
+            # with a time given, a phrase with another time is about something else
+            used += [q for q in found if has_date(q) and not (has_time(p) and has_time(q))][:1]
+        if not has_time(p) and "seconds" not in p and not any(has_time(q) for q in used):
+            used += [q for q in found if has_time(q) and not has_date(q)][:1]
+    heard = []
+    for q in sorted(used, key=lambda q: q["start"]):
+        heard.append(body[q["start"]:q["end"]].strip(" @"))
+        p = {**q, **p}
+    p.pop("start", None), p.pop("end", None)
+    for q in sorted(used, key=lambda q: -q["start"]):
+        left, right = body[:q["start"]].rstrip(), body[q["end"]:].lstrip()
+        body = left + ("" if not left or right[:1] in tuple(",.;:!?") else " ") + right
+    return p, body, heard
+
+
+def complete(p):
+    """A month, day and year were all given (even if they are no good)."""
+    return bool(p and p.get("month") and p.get("day") and p.get("year"))
+
+
+HOUR = r"(\d{1,2})(:\d\d)?(?:\s*([ap])(?:\.\s?m\b\.?|m\b))?"
+RANGE = re.compile(rf"(?<![\d/:.$#-])\b(from\s+|at\s+|between\s+)?{HOUR}\s*(?:\b(?:to|until|till|til|and)\b|[-–—])\s*"
+                   rf"{HOUR}(?![\d/:%]|\.\d)", re.I)
+
+
+# What is left of a range when its start was in the phrase before: "Sunday at 8am | to 4pm, work"
+RANGE_END = re.compile(rf"\s*(?:(?:to|until|till|til)\b|[-–—])\s*{HOUR}(?![\d/:%]|\.\d)", re.I)
+
+
+def range_start(h1, m1, half1, h2, m2, half2):
+    """The start of a range, with AM or PM: without one, the closest before the end, or in the daytime."""
+    start = f"{h1}{m1 or ''}"
+    if half1:
+        return f"{start}{half1}m"
+    if not 1 <= h1 <= 12 or h2 > 12:
+        return start
+    half = "p" if h1 in (12, 1, 2, 3, 4, 5) else "a"
+    if half2:
+        def long(x):                                                             # minutes from h1 to h2
+            a, b = ((h % 12 + 12 * (k.lower() == "p")) * 60 + int((n or ":0")[1:]) for h, n, k in
+                    ((h1, m1, x), (h2, m2, half2)))
+            return (b - a) % 1440 or 1440
+        half = min("ap", key=long)
+    return f"{start}{half}m"
+
+
+def range_end(start, hour, minutes, half):
+    """The end of a range as "16:00", for its start "08:00": without AM or PM, the next one. None if it is no time."""
+    hour, minute = int(hour), int((minutes or ":0")[1:])
+    if minute > 59 or hour > 24 or half and not 1 <= hour <= 12:
+        return None
+    if half:
+        hours = [hour % 12 + 12 * (half.lower() == "p")]
+    else:
+        hours = [hour % 24] if hour > 12 or not hour else [hour % 12, hour % 12 + 12]
+    begin = int(start[:2]) * 60 + int(start[3:])
+    end = min((h * 60 + minute for h in hours), key=lambda x: (x - begin) % 1440 or 1440)
+    return f"{end // 60:02}:{end % 60:02}"
+
+
+def time_range(text):
+    """"8am to 4pm" in the first sentence as "at 8am until 4pm", for split_when to find the start:
+    (the text, "until 4pm", the parts of the end), or (text, "", None).
+    Bare numbers ("8 to 4") are times only after "work" or in "from 8 to 4" with a type."""
+    end = SENTENCE.search(text, len(text) - len(LEADING.sub("", text)))
+    m = RANGE.search(text, 0, end.start() if end else len(text))
+    if not m:
+        return text, "", None
+    word, h1, m1, half1, h2, m2, half2 = m.groups()
+    word, h1, h2 = (word or "").strip().lower(), int(h1), int(h2)
+    if h1 > 24 or h2 > 24 or ("and" in m.group()[len(word):].lower()) != (word == "between"):
+        return text, "", None
+    after_work = re.search(r"\bwork(?: shift)?[\s,:]*\Z", text[:m.start()], re.I)
+    if not (half1 or half2 or m1 and m2) and not (after_work or word in ("from", "between") and kind_of(text)):
+        return text, "", None
+    until = f"until {text[m.start(5):m.end()]}"
+    return (f"{text[:m.start()]}at {range_start(h1, m1, half1, h2, m2, half2)} {until}{text[m.end():]}",
+            until, (h2, m2, half2))
+
+
+def finish(body, lead, heard, now):
+    """The reminder for its words after the phrase lead: {date, time, end, text, problem, heard, moved}."""
+    m = RANGE_END.match(body) if lead and "time" in lead else None
+    if m and (m[2] or m[3] or re.match(r"\s*(?:[,.;]|$)", body[m.end():])):
+        until, parts = m.group(), m.groups()
+    else:
+        body, until, parts = time_range(body)
+    p, body, more = split_when(body, lead)
+    d = resolve(p, now)
+    d["end"] = range_end(d["time"], *parts) if parts and d["time"] else None
+    if d["end"]:                                             # else it stays in the text
+        before, _, after = body.partition(until)
+        body = f"{before.rstrip()}{'' if re.match(r'[,.;:!?]', after) else ' '}{after.lstrip()}"
+    body = clean(body)
+    if not any(c.isalnum() for c in body):
+        body = ""
+    if not body:
+        nothing = "nothing was said to be reminded of"
+        d["problem"] = f"{d['problem']}, and {nothing}" if d["problem"] else nothing
+    return {**d, "text": body, "heard": " ".join(filter(None, [heard, *more]))}
+
+
+def read_field(text, now):
+    """The date and time in text, which holds nothing else."""
+    if not text.strip():
+        raise Problem(f"Type when. {EXAMPLES}")
+    w = Words(text)
+    p = read_when(w, 0, "field")
+    if not p or text[p["end"]:].strip(" .,;!") or text[:p["start"]].strip(" .,;!@"):
+        rest = text[p["end"]:].strip(" .,;!") if p else text.strip()
+        raise Problem(f'"{rest or text.strip()}" was not understood as a date or time. {EXAMPLES}')
+    d = resolve(p, now)
+    if d["problem"]:
+        raise Problem(f"{d['problem'][:1].upper()}{d['problem'][1:]}. {EXAMPLES}")
+    return d
+
+
+def read_fields(date, time, now):
+    """The panel's date box and time box ("8:30 PM", "8am to 4pm"). No time: all day, unless it
+    stands in the date box."""
+    time = time.strip()
+    if m := re.fullmatch(rf"(?:from\s+)?{HOUR}\s*(?:\b(?:to|until|till|til)\b|[-–—])\s*{HOUR}", time, re.I):
+        h1, m1, half1, *parts = m.groups()
+        d = read_fields(date, range_start(int(h1), m1, half1, int(parts[0]), *parts[1:]), now)
+        d["end"] = range_end(d["time"], *parts)
+        if not d["end"]:
+            raise Problem(f'"{time}" is not a time. Type it like 8:00 AM to 4:00 PM.')
+        return d
+    if not time:
+        return read_field(date, now)
+    w = Words(f"at {time}")                    # "at": a lone 8 is a time, not a day
+    p = read_when(w, 0, "field")
+    if not p or dated_so_far(p) or not ("time" in p or "bad" in p) or w.text[p["end"]:].strip(" .,;!"):
+        raise Problem(f'"{time}" is not a time. Type it like 8:30 PM, or leave it empty for all day.')
+    d = read_when(Words(date), 0, "field")
+    if d and {"time", "bad", "part", "seconds"} & d.keys():
+        raise Problem("There is a time in both boxes. Leave it in one of them.")
+    return read_field(f"{date.strip()} at {time}".strip(), now)
+
+
+# "reminder for", and the ways it gets misheard. Anything but the plain form
+# must be followed by a date, or start a sentence and go on like a reminder.
+TRIGGER = re.compile(r"\b(?:(reminders?)|remainder|remind her|(remind me))\b[\s,:;.-]*"
+                     r"(?:(for)\b|(four|4)\b|(to|that)\b)?", re.I)
+OPENING = re.compile(r"(?:^|[.!?,;:\n])\s*(?:(?:okay|ok|so|um|uh|and|also|then|next|another|new|a|the|set|"
+                     r"add|create|make|please|hey|second|first|one|more)\b[\s,]*)*\Z", re.I)
+NEW_SENTENCE = re.compile(OPENING.pattern.replace(",;:", "", 1), re.I)
+JOINING = re.compile(r"[\s,;.:-]*(?:\b(?:and|also|then|next|another|set|add|create|make|a|new|plus|second|"
+                     r"um|uh|okay|ok)\b[\s,;.:-]*)+\Z", re.I)
+LEADING = re.compile(r"^(?:[\s,;.:–—-]+|(?:to|that|um|uh)\b(?=\s))+", re.I)
+
+
+ABOUT = re.compile(r"(?:(?:about|of)\b\s*)?", re.I)
+
+
+def clean(text):
+    text = LEADING.sub("", " ".join(text.split())).strip(" ,;:-–—")
+    text = re.sub(r"(?<!\.\w)\.$", "", text)               # but keep "3 p.m."
+    return text[:1].upper() + text[1:]
+
+
+def read_lead(text, start):
+    """(the phrase right at text[start:] or None, where the rest begins, the phrase's words)."""
+    p = read_when(Words(text, start), 0, "lead") if Words(text, start).t else None
+    if not p or text[start:p["start"]].strip(" \n,.:;-–—@"):
+        return None, start, ""
+    return p, p["end"], re.sub(r"^(?:(?:the|on|for|at|um|uh)\s+)+", "", text[p["start"]:p["end"]].strip(" @\n"), flags=re.I)
+
+
+def kind_with_day(text):
+    """The first sentence of text names a game, exam, assignment or work, and a day."""
+    m = SENTENCE.search(text)
+    text = text[:m.start()] if m else text
+    return bool(kind_of(text) and (DATE_KEYS | {"day"}) & split_when(text, None)[0].keys())
+
+
+# A sentence that is a reminder without saying so names its type early on, after some of
+# these and, but for "work" (also a verb), up to four more words ...
+FILLER = r"(?:(?:okay|ok|so|um|uh|and|also|then|hey|oh|well|plus|now)\b[\s,]*)*"
+PLAIN = re.compile(FILLER + r"(?:(?:the|a|an|my|our|i|we|i['’]m|i['’]ve|we['’]ve|have|got|going|go|need|to|there|there['’]s|"
+                   r"is|new|next|another)\b[\s,:]*)*(?:work\b|(?:[\w'’&-]+[\s,:]+){0,4}?(?:exam|assignment|game)s?\b)", re.I)
+# ... and is not about something over, called off or only wondered about.
+NOT_PLAIN = re.compile(r"\b(?:was|were|had|did|been|went|won|lost|missed|took|told|said|talked|finished|cancell?ed|"
+                       r"yesterday|ago|no|not|never|if|last\s+(?:night|week|weekend|month|year|"
+                       + "|".join(WEEKDAYS) + r"))\b|n['’]t\b", re.I)
+
+
+def plain(sentence, now):
+    """The reminder in a sentence like "Work on November 9th at 9 a.m.", or None."""
+    if TRIGGER.search(sentence) or NOT_PLAIN.search(sentence) or not kind_with_day(sentence):
+        return None
+    if not PLAIN.match(split_when(time_range(sentence)[0], None)[1].strip()):
+        return None
+    r = finish(re.sub(rf"^\s*{FILLER}", "", sentence, flags=re.I), None, "", now)
+    if (r["problem"] or "").endswith("in the past"):
+        return None
+    r["text"] = re.sub(r"\s+(?:is|are|will be)$", "", r["text"])
+    return r
+
+
+def find_reminders(text, now):
+    """Every "reminder for ..." in a transcript, as finish() gives them.
+    now: when it was recorded."""
+    found = []
+    pos = 0
+    while m := TRIGGER.search(text, pos):
+        name, me, for_, four, to = m.groups()
+        lead, end, heard = read_lead(text, m.end())
+        if four and not complete(lead):                 # "reminder 4/3/2027", "reminder 4:30"
+            other = read_lead(text, m.start(4))
+            if complete(other[0]) or other[0] and (not lead or re.match(r"[:.]\d", text[m.end():])):
+                lead, end, heard = other
+        # Without anything like a date, "the reminder for my team" is just talk,
+        # unless a sentence starts with it.
+        before = text[:m.start()]
+        wanted = complete(lead) or name and for_ and (lead or OPENING.search(before)) or \
+            (name or me) and (lead or to) and NEW_SENTENCE.search(before) and \
+            not (found and not re.search(r"\w", text[found[-1][2]:m.start()]))
+        if not wanted and not for_ and NEW_SENTENCE.search(before):       # "remind me about the exam on Friday"
+            other = TRIGGER.search(text, m.end())
+            if kind_with_day(text[m.end():other.start() if other else None]):
+                wanted, end = True, m.end() + ABOUT.match(text[m.end():]).end()
+        pos = max(m.end(), end) if wanted else m.end()
+        if wanted:
+            found.append((m.start(), lead, pos, heard))
+    # What comes after "reminder for ..." is its text; before the first one, plain sentences count.
+    out, pos = [], 0
+    limit = found[0][0] if found else len(text)
+    while pos < limit:
+        m = SENTENCE.search(text, pos)
+        end = m.end() if m else len(text)
+        if end <= limit and "?" not in (m.group() if m else "") and (r := plain(text[pos:end], now)):
+            out.append(r)
+        pos = end
+    for n, (_, lead, start, heard) in enumerate(found):
+        last = n + 1 == len(found)
+        body = text[start:None if last else found[n + 1][0]]
+        out.append(finish(body if last else JOINING.sub("", body), lead, heard, now))
+    return out
+
+
+ASKING = re.compile(r"\s*(?:(?:please|can you|could you|hey)\s+)*(?:(?:set|add|create|make)\s+)?(?:(?:a|an|the|new|me)\s+)*"
+                    r"(?:reminders?|remind me)\b[\s,:;.-]*(?:(?:for|to|that)\b)?", re.I)
+
+
+def understand(text, now):
+    """The reminder in a typed line, with or without "reminder for" in front."""
+    m = ASKING.match(text)
+    lead, end, heard = read_lead(text, m.end() if m else 0)
+    return finish(text[end:], lead, heard, now)
+
+
+# ---- files ---------------------------------------------------------------------
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as e:
+        raise Problem(f"cannot read {path.replace(HOME, '~', 1)}: {e}") from e
+    if not isinstance(data, type(default)):
+        raise Problem(f"cannot read {path.replace(HOME, '~', 1)}: unexpected contents")
+    return data
+
+
+def write_file(path, text):
+    """Replace path in one step, so a crash leaves the old or the new file."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def lock(name):
+    os.makedirs(DATA, exist_ok=True)
+    with open(f"{DATA}/.{name}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def changing(path, default):
+    """Load a JSON file, let the caller change it, save it. An unreadable file
+    raises and is left alone rather than being replaced by an empty one."""
+    with lock("data"):
+        data = read_json(path, default)
+        before = json.dumps(data)
+        yield data
+        if json.dumps(data) != before:
+            write_file(path, json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+
+
+def set_status(note, state=None, message=""):
+    with changing(STATUS, {}) as st:
+        st.pop(note, None)
+        if state:
+            st[note] = {"state": state, "message": message}
+
+
+def audio(note):
+    return os.path.join(DIR, f"{note}.ogg")
+
+
+def transcript(note):
+    return os.path.join(DIR, f"{note}.txt")
+
+
+def note_name(arg):
+    """A recording's name from a name or a path; it must exist in the folder."""
+    note = os.path.basename(arg)
+    note = note[:-4] if note.endswith((".ogg", ".txt")) else note
+    if not note or not os.path.isfile(audio(note)):
+        raise Problem(f"there is no recording {note or arg}")
+    return note
+
+
+def recorded(note):
+    """When a recording was made: from its name, else from the file."""
+    try:
+        made = datetime.datetime.strptime(note[:19], "%Y-%m-%d_%H-%M-%S")
+        with contextlib.suppress(OSError):               # the second 1:30 when the clocks go back
+            second = made.replace(fold=1)
+            if made.timestamp() < second.timestamp() <= os.path.getmtime(audio(note)) < second.timestamp() + 7200:
+                return second
+        return made
+    except ValueError:
+        with contextlib.suppress(OSError):
+            return datetime.datetime.fromtimestamp(os.path.getmtime(audio(note)))
+        return datetime.datetime.now()
+
+
+def in_progress():
+    """The recording voice-rec is making right now, if any."""
+    try:
+        with open(f"{RUN}/voice-rec/state.json") as f:
+            return os.path.basename(json.load(f)["file"])[:-4]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def all_notes():
+    """Recordings and transcripts, newest first: [(name, has transcript)]."""
+    try:
+        files = set(os.listdir(DIR))
+    except FileNotFoundError:
+        return []
+    running = in_progress()
+    names = {f[:-4] for f in files if f.endswith(".ogg")} - {running}
+    # a transcript whose audio was deleted stays searchable
+    names |= {f[:-4] for f in files if f.endswith(".txt") and re.match(r"\d{4}-\d\d-\d\d_", f)}
+    return [(n, f"{n}.txt" in files) for n in sorted(names, reverse=True)]
+
+
+def missing():
+    return [n for n, done in all_notes() if not done]
+
+
+# ---- transcription ---------------------------------------------------------------
+
+def loudest(wav):
+    """Level in dB of the loudest 0.1 s of a 16 kHz mono 16-bit wav."""
+    peak = 0.0
+    with open(wav, "rb") as f:
+        f.seek(44)
+        while chunk := f.read(3200):
+            samples = array.array("h", chunk[:len(chunk) // 2 * 2])
+            if samples:
+                peak = max(peak, sum(s * s for s in samples) / len(samples))
+    return 10 * math.log10(peak / 32768 ** 2) if peak else -120.0
+
+
+def tidy(raw):
+    """whisper's output without its sound notes ([BLANK_AUDIO], (wind), *music*)."""
+    raw = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def recognize(path):
+    """The words in a recording; "" if nothing was said. Raises Problem."""
+    for tool, package in (("ffmpeg", "ffmpeg"), ("whisper-cli", "whisper-cpp")):
+        if not shutil.which(tool):
+            raise Problem(f"{tool} is not installed (package {package})")
+    if not os.path.isfile(MODEL):
+        raise Problem(f"the speech model is missing: {MODEL.replace(HOME, '~', 1)}")
+    with tempfile.TemporaryDirectory(prefix="voice-notes-") as tmp:
+        wav = f"{tmp}/audio.wav"
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
+                            "-ar", "16000", "-c:a", "pcm_s16le", "-bitexact", wav],
+                           capture_output=True, text=True, errors="replace")
+        if r.returncode or not os.path.isfile(wav):
+            why = (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1]
+            raise Problem(f"the audio cannot be read: {why}")
+        level = loudest(wav)
+        if level < SILENCE_DB:
+            return ""
+        seconds = os.path.getsize(wav) / 32000
+        threads = str(max(1, (os.cpu_count() or 2) // 2))
+        try:
+            r = subprocess.run(["whisper-cli", "-m", MODEL, "-f", wav, "-l", "en", "-t", threads,
+                                "--no-timestamps", "--no-prints"],
+                               capture_output=True, text=True, errors="replace", timeout=120 + 5 * seconds)
+        except subprocess.TimeoutExpired:
+            raise Problem("whisper took too long and was stopped") from None
+        if r.returncode:
+            why = (r.stderr.strip().splitlines() or [f"exit status {r.returncode}"])[-1]
+            raise Problem(f"whisper failed: {why}")
+        text = tidy(r.stdout)
+        if level < QUIET_DB and text.lower().strip(" .!?") in STOCK:
+            return ""
+        return text if any(c.isalnum() for c in text) else ""
+
+
+def transcribe(note):
+    """Transcribe one recording: reminders, then NOTE.txt. Returns the new reminders."""
+    if os.path.exists(transcript(note)):                 # never overwrite one
+        set_status(note)
+        return []
+    text = recognize(audio(note))
+    if not text:
+        set_status(note, "silent", "No speech was found in this recording")
+        return []
+    new = []
+    # Reminders go first: if this is interrupted before the transcript exists it
+    # runs again, and the ones already there are recognized.
+    with changing(REMINDERS, []) as all_:
+        have = {(r.get("note"), r.get("source")) for r in all_}
+        for n, r in enumerate(find_reminders(text, recorded(note))):
+            if (note, n) not in have:
+                r.update(id=uuid.uuid4().hex[:8], note=note, source=n, done=False,
+                         created=datetime.datetime.now().isoformat(timespec="seconds"))
+                new.append(r)
+                all_.append({k: v for k, v in r.items() if k != "moved"})
+    write_file(transcript(note), text + "\n")
+    set_status(note)
+    return new
+
+
+def queue(notes):
+    with changing(STATUS, {}) as st:
+        for n in notes:
+            st[n] = {"state": "pending", "message": ""}
+    start_worker()
+
+
+def run_apart(cmd, *options):
+    """Start cmd in a unit of its own, so that it does not end with whatever called this."""
+    if shutil.which("systemd-run") and subprocess.run(
+            ["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", *options, *cmd],
+            stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
+        return
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def start_worker():
+    """Transcribe the queue in a unit of its own: closing
+    whatever started voice-rec, or restarting the bar, must not end it."""
+    me = [sys.executable, os.path.realpath(__file__), "_work"]
+    env = [f"--setenv={k}={os.environ[k]}" for k in ("VOICE_REC_DIR", "VOICE_NOTES_DIR", "VOICE_NOTES_MODEL", "PATH")
+           if k in os.environ]
+    run_apart(me, "--nice=10", "--description=Transcribe voice recordings", *env)
+
+
+def work():
+    """Transcribe everything queued, one at a time. A second worker waits, then
+    looks at the queue itself, so nothing queued meanwhile is missed."""
+    with lock("worker"):
+        while True:
+            waiting = [n for n, s in read_json(STATUS, {}).items() if s.get("state") == "pending"]
+            if not waiting:
+                return
+            note = min(waiting)
+            if not os.path.isfile(audio(note)):          # deleted meanwhile
+                set_status(note)
+                continue
+            try:
+                new = transcribe(note)
+            except (Problem, OSError) as e:
+                set_status(note, "failed", str(e))
+                print(f"{note}: failed: {e}", flush=True)
+                notify("Transcription failed", f"{e}\nThe recording {note} is kept.", note, retry=True)
+                continue
+            state = read_json(STATUS, {}).get(note, {}).get("state", "done")
+            print(f"{note}: {state}, {len(new)} reminder(s)", flush=True)
+            if state == "silent":
+                notify("No speech found", f"The recording {note} is kept.", note, retry=True)
+            if new:
+                close_saved_notification(note)
+            good = [r for r in new if not r["problem"]]
+            if good:
+                notify("Reminder added" if len(good) == 1 else f"{len(good)} reminders added",
+                       "\n".join(describe(r) for r in good), note)
+            for r in new:
+                if r["problem"]:
+                    notify("Reminder needs fixing", f"{r['problem'][:1].upper()}{r['problem'][1:]}\n{r['text']}",
+                           note, fix=True)
+
+
+# Like voice-rec's "Recording saved": clicking the notification or its button
+# acts on it, in a detached shell because notify-send waits for that.
+NOTIFY = r'''
+app=$1 urgency=$2 icon=$3 title=$4 body=$5 target=$6 me=$7 label=$8 action=$9
+shift 9
+if [ -n "$3" ]; then set -- "$1" "$2" -A folder="Show in folder"; else set -- "$1" "$2"; fi
+second=$1 then=$2
+shift 2
+choice=$(notify-send -a "$app" -u "$urgency" -i "$icon" -A default="$label" -A second="$second" "$@" "$title" "$body")
+case "$choice" in
+    default) "$me" "$action" "$target" ;;
+    second) "$me" "$then" "$target" ;;
+    folder) "${me%/*}/voice-rec" open ;;
+esac
+'''
+
+
+def notify(title, body, target, retry=False, fix=False, due=False):
+    """target: a recording, or with due the id of a reminder whose time has come."""
+    label, action = ("Try again", "retry") if retry else ("Fix it", "fix") if fix else \
+        ("Show", "show-reminder" if due else "show")
+    second = ("Mark as done", "done") if due else ("Play recording", "notify-play")
+    urgency = "critical" if retry or fix or due else "normal"
+    icon = "dialog-error" if retry or fix else "appointment-soon"
+    cmd = ["sh", "-c", NOTIFY, "voice-notes-notify", APP, urgency, icon, title, body, target,
+           os.path.realpath(__file__), label, action, *second, "" if due else "folder"]
+    with contextlib.suppress(OSError):
+        run_apart(cmd)
+
+
+def close_saved_notification(note):
+    """Take back voice-rec's "Recording saved" once the recording is announced as a reminder."""
+    with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
+        with open(f"{RUN}/voice-rec/notification-{note}") as f:
+            shown = int(f.read())
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path",
+                        "/org/freedesktop/Notifications", "--method",
+                        "org.freedesktop.Notifications.CloseNotification", str(shown)], capture_output=True, timeout=5)
+
+
+# ---- playback --------------------------------------------------------------------
+
+class Player:
+    """A connection to the running mpv; OSError when there is none."""
+
+    def __init__(self):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(5)
+        try:
+            self.s.connect(PLAYER)
+        except OSError:
+            self.s.close()
+            raise
+        self.lines = self.s.makefile("r", encoding="utf-8", errors="replace")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.lines.close()
+        self.s.close()
+
+    def read(self):
+        line = self.lines.readline()
+        if not line:
+            raise ConnectionError("the player has ended")
+        return json.loads(line)
+
+    def ask(self, *command):
+        """mpv's answer to a command; None if it refused, like the position before there is one."""
+        self.s.sendall(json.dumps({"command": command, "request_id": 1}).encode() + b"\n")
+        while True:
+            answer = self.read()
+            if answer.get("request_id") == 1 and "error" in answer:
+                return answer.get("data") if answer["error"] == "success" else None
+
+
+def connect_player():
+    """The running player, else a new one."""
+    with contextlib.suppress(OSError):
+        return Player()
+    if not shutil.which(MPV[0]):
+        raise Problem("mpv is not installed (package mpv)")
+    os.makedirs(os.path.dirname(PLAYER), exist_ok=True)
+    run_apart([*MPV, f"--input-ipc-server={PLAYER}"], "--description=Play a voice recording")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError):
+            return Player()
+        time.sleep(0.02)
+    raise Problem("the player (mpv) did not start")
+
+
+def play(note):
+    """Play a recording; whatever was playing stops. Returns once it is heard, raises if it cannot be."""
+    path = audio(note)
+    if not os.path.isfile(path):
+        raise Problem(f"The recording {note} is missing: {path.replace(HOME, '~', 1)} does not exist.")
+    if not os.path.getsize(path):
+        raise Problem(f"The recording {note} is empty.")
+    with lock("player"):
+        for last_try in (False, True):
+            try:
+                return load(path, note)
+            except OSError as e:                             # it may just have ended by itself
+                if last_try:
+                    raise Problem(f"The recording {note} cannot be played: {e}") from e
+
+
+def load(path, note):
+    with connect_player() as p:
+        p.ask("set_property", "idle", "yes")                 # so that it stays for the answer
+        p.ask("set_property", "pause", False)
+        p.ask("stop")
+        mine = (p.ask("loadfile", path) or {}).get("playlist_entry_id")
+        while True:
+            e = p.read()
+            if e.get("event") == "playback-restart":
+                break
+            if e.get("event") == "end-file" and e.get("playlist_entry_id") == mine:
+                if e.get("reason") == "eof":                 # a moment's sound, already over
+                    break
+                p.ask("quit")
+                raise Problem(f"The recording {note} cannot be played: {e.get('file_error') or 'nothing in it is sound'}.")
+        with contextlib.suppress(OSError):                   # a short one may be over, and the player gone
+            p.ask("set_property", "idle", "once")            # it ends with the recording
+            if p.ask("get_property", "idle-active"):
+                p.ask("quit")
+
+
+def pause():
+    try:
+        with Player() as p:
+            p.ask("cycle", "pause")
+    except OSError:
+        raise Problem("nothing is playing") from None
+
+
+def stop():
+    with contextlib.suppress(OSError), Player() as p:
+        p.ask("quit")
+
+
+def playing():
+    """What is being played: {note, title, paused, position, length} ("note" is empty for nothing)."""
+    nothing = {"note": "", "title": "", "paused": False, "position": 0, "length": 0}
+    if not os.path.exists(PLAYER):
+        return nothing
+    try:
+        with Player() as p:
+            path = p.ask("get_property", "path")
+            position = p.ask("get_property", "time-pos")
+            if not path or position is None:
+                return nothing
+            note = os.path.basename(path)[:-4]
+            return {"note": note, "title": note_title(note), "paused": bool(p.ask("get_property", "pause")),
+                    "position": int(position), "length": round(p.ask("get_property", "duration") or 0)}
+    except (OSError, ValueError):
+        return nothing
+
+
+def note_title(note):
+    """What to call a recording: its reminders, else when it was made."""
+    with contextlib.suppress(Problem):
+        texts = [r["text"] for r in linked(read_json(REMINDERS, [])).get(note, []) if r.get("text")]
+        if texts:
+            return ", ".join(texts)
+    return f"Recording from {when(recorded(note))}"
+
+
+# ---- reminders -------------------------------------------------------------------
+
+def day_label(iso, today=None):
+    today = today or datetime.date.today()
+    d = datetime.date.fromisoformat(iso)
+    if (d - today).days in (0, 1):
+        return ("Today", "Tomorrow")[(d - today).days]
+    return f"{d:%b} {d.day}" + (f", {d.year}" if d.year != today.year else "")
+
+
+def due(r):
+    """The moment of a reminder with a time, as a timestamp; None without one."""
+    if not r.get("date") or not r.get("time"):
+        return None
+    return datetime.datetime.fromisoformat(f"{r['date']}T{r['time']}").replace(fold=r.get("fold", 0)).timestamp()
+
+
+def is_late(r, now):
+    at = due(r)
+    return at <= now.timestamp() if at is not None else r["date"] < now.date().isoformat()
+
+
+# Types of reminder, by a whole word (or its plural) in the text. With several,
+# the first in this list counts. Work is last, as it is often just a verb ("work on
+# the assignment"), and has no plural ("see if it works").
+KINDS = {k: re.compile(rf"\b{k}{'' if k == 'work' else 's?'}\b", re.I) for k in ("exam", "assignment", "game", "work")}
+
+
+def kind_of(text):
+    """One of KINDS, or "" for a default reminder."""
+    return next((k for k, word in KINDS.items() if word.search(text)), "")
+
+
+# What is coming up, most important group first: (title, test(days left, kind)).
+# A reminder is in the first group that takes it. The panel shows a title once,
+# with a line between groups that share it.
+GROUPS = [
+    ("Today", lambda days, kind: days <= 0),
+    ("This week", lambda days, kind: days <= 7),
+    ("Later", lambda days, kind: kind in ("exam", "assignment")),
+    ("Later", lambda days, kind: kind == "work"),
+    ("Later", lambda days, kind: kind == "game"),
+    ("Later", lambda days, kind: True),
+]
+
+
+def days_left(r, now):
+    """Calendar days from today, so neither the time of day nor a clock change matters."""
+    return (datetime.date.fromisoformat(r["date"]) - now.date()).days
+
+
+def grouped(coming, now):
+    """[(title, reminders)] of the groups that have any, each in the order of coming (soonest first)."""
+    out = [(title, []) for title, _ in GROUPS]
+    for r in coming:
+        days, kind = days_left(r, now), kind_of(r["text"])
+        out[next(i for i, (_, test) in enumerate(GROUPS) if test(days, kind))][1].append(r)
+    return [g for g in out if g[1]]
+
+
+def time_left(r, now):
+    """(days, None), or (None, minutes) for one with a time less than 24 real hours away;
+    negative when it has passed. Changes only at whole minutes."""
+    days, at = days_left(r, now), due(r)
+    if at is None:
+        return days, None
+    minutes = round((at - now.replace(second=0, microsecond=0).timestamp()) / 60)
+    if abs(minutes) < 24 * 60:
+        return None, minutes
+    return days or (1 if minutes > 0 else -1), None          # a day with a clock change can be 25 hours long
+
+
+def relative_label(r, now):
+    """In 3 days, In 5 hours 20 minutes, In 1 minute, Now, 2 days ago; Today for one without a time."""
+    def count(n, unit):
+        return f"{n} {unit}{'' if n == 1 else 's'}"
+    days, minutes = time_left(r, now)
+    if days == 0:
+        return "Today"
+    if minutes == 0:
+        return "Now"
+    if days:
+        text = count(abs(days), "day")
+    else:
+        parts = zip(divmod(abs(minutes), 60), ("hour", "minute"))
+        text = " ".join(count(n, unit) for n, unit in parts if n)
+    return f"{text} ago" if (days or minutes) < 0 else f"In {text}"
+
+
+def exact_label(r):
+    """Fri, Dec 25, 2026, 8:30 PM"""
+    d = datetime.date.fromisoformat(r["date"])
+    return f"{d:%a, %b} {d.day}, {d.year}, {hours_label(r) or 'all day'}"
+
+
+def time_label(r):
+    return clock(*map(int, r["time"].split(":"))) if r.get("time") else ""
+
+
+def hours_label(r):
+    """8:00 AM – 4:00 PM, or 8:00 AM without an end"""
+    return time_label(r) + (f" – {clock(*map(int, r['end'].split(':')))}" if r.get("time") and r.get("end") else "")
+
+
+def label(r, now):
+    """Today 8:30 PM"""
+    return f"{day_label(r['date'], now.date())} {time_label(r)}".strip()
+
+
+def bar_label(r, now):
+    """The time left, on the bar, never a time of day: 3D, 5H less than 24 hours before (rounded
+    down), 45M in the last hour, Now; 3D ago when it has passed; nothing for all day today."""
+    days, minutes = time_left(r, now)
+    if days == 0:
+        return ""
+    if minutes == 0:
+        return "Now"
+    n = abs(days or minutes)
+    text = f"{n}D" if days else f"{n}M" if n < 60 else f"{n // 60}H"
+    return f"{text} ago" if (days or minutes) < 0 else text
+
+
+def tip_label(r, now):
+    """When, in the bar's tooltip: the time left as on the bar if that is hours or minutes, else the
+    date: 12/23 this year, 1/5/2027 in another (nothing for all day today)."""
+    d = datetime.date.fromisoformat(r["date"])
+    if time_left(r, now)[1] is not None or d == now.date():
+        return bar_label(r, now)
+    return f"{d.month}/{d.day}" + (f"/{d.year}" if d.year != now.year else "")
+
+
+def describe(r, now=None):
+    """A new reminder with all that was filled in, so that a wrong guess shows:
+    Tomorrow, Wed Dec 23, 8:30 AM: Call mom (that time has already passed today)"""
+    now = now or datetime.datetime.now()
+    d = datetime.date.fromisoformat(r["date"])
+    day = day_label(r["date"], now.date())
+    if day in ("Today", "Tomorrow"):
+        day = f"{day}, {d:%a %b} {d.day}"
+    else:
+        day = f"{d:%a} {day}"
+    notes = [r["moved"]] if r.get("moved") else []
+    if is_late(r, now):
+        notes.append("already past")
+    return f"{day}, {hours_label(r) or 'all day'}: {r['text']}" + (f" ({'; '.join(notes)})" if notes else "")
+
+
+def overview(reminders, now):
+    """What the bar shows: the next reminder, how many share its day, and how
+    many are overdue or need fixing."""
+    open_ = [r for r in reminders if not r.get("done")]
+    fix = [r for r in open_ if r.get("problem") or not r.get("date")]
+    # on the same day, those with a time go first
+    dated = sorted((r for r in open_ if r not in fix),
+                   key=lambda r: (r["date"], r.get("time") or "99", r.get("created", "")))
+    late = [r for r in dated if is_late(r, now)]
+    coming = [r for r in dated if r not in late]
+    nxt = coming[0] if coming else None
+    return {"next": nxt, "label": label(nxt, now) if nxt else "",
+            "more": sum(r["date"] == nxt["date"] for r in coming) - 1 if nxt else 0,
+            "overdue": late, "fix": fix, "coming": coming}
+
+
+def alert_due(now):
+    """Notify about each reminder whose time has come, once. Returns when the next one is due."""
+    ready, waiting = [], []
+    with changing(REMINDERS, []) as all_:
+        for r in all_:
+            at = due(r)
+            if at is None or r.get("done") or r.get("problem") or r.get("alerted"):
+                continue
+            if at <= now.timestamp():
+                r["alerted"] = True
+                ready.append(dict(r))
+            else:
+                waiting.append(at)
+    for r in ready:
+        notify(r["text"], f"Reminder for {label(r, now)}", r["id"], due=True)
+    return min(waiting, default=math.inf)
+
+
+def remind(words, now=None):
+    """Add a typed reminder. One that cannot be used raises, and nothing is stored."""
+    now = now or datetime.datetime.now()
+    r = understand(" ".join(words.split()), now)
+    if not r["text"]:
+        raise Problem('Type what to be reminded of, like "call mom tomorrow at 8:30".')
+    if r["problem"]:
+        raise Problem(f"{r['problem'][:1].upper()}{r['problem'][1:]}. {EXAMPLES}")
+    moved = r.pop("moved")
+    r.update(id=uuid.uuid4().hex[:8], note="", source=0, done=False,
+             created=datetime.datetime.now().isoformat(timespec="seconds"))
+    with changing(REMINDERS, []) as all_:
+        all_.append(r)
+    return {**r, "moved": moved}
+
+
+def change(rid, **values):
+    with changing(REMINDERS, []) as all_:
+        for r in all_:
+            if r.get("id") == rid:
+                r.update(values)
+                return
+        raise Problem(f"there is no reminder {rid}")
+
+
+def edit(rid, date, text, now=None, time=""):
+    now = now or datetime.datetime.now()
+    text = " ".join(text.split())
+    d = read_fields(date, time, now)
+    if not text:
+        raise Problem("Type what to be reminded of.")
+    values = {"date": d["date"], "time": d["time"], "end": d.get("end"), "fold": d.get("fold", 0), "text": text}
+    change(rid, **values, problem=None, alerted=False)
+    return {**values, "moved": d["moved"]}
+
+
+def linked(reminders):
+    """The reminders of each recording that has any: {note: [reminder]}."""
+    out = {}
+    for r in reminders:
+        if r.get("note"):
+            out.setdefault(r["note"], []).append(r)
+    return out
+
+
+def delete(rid):
+    with changing(REMINDERS, []) as all_:
+        keep = [r for r in all_ if r.get("id") != rid]
+        if len(keep) == len(all_):
+            raise Problem(f"there is no reminder {rid}")
+        all_[:] = keep
+
+
+def delete_recording(note):
+    """Move a recording and its transcript to the trash. Its reminders stay, on their own."""
+    if read_json(STATUS, {}).get(note, {}).get("state") == "pending":
+        raise Problem("This recording is still being transcribed. Try again in a moment.")
+    if note == in_progress():
+        raise Problem("This recording is still being made.")
+    files = [p for p in (audio(note), transcript(note)) if os.path.isfile(p)]
+    if not files or os.path.basename(note) != note:
+        raise Problem(f"there is no recording {note}")
+    if playing()["note"] == note:
+        stop()
+    r = subprocess.run(["gio", "trash", "--", *files], capture_output=True, text=True)
+    if r.returncode or any(os.path.exists(p) for p in files):
+        raise Problem(f"The recording could not be moved to the trash: {r.stderr.strip()}")
+    set_status(note)
+    with changing(REMINDERS, []) as all_:
+        for r in all_:
+            if r.get("note") == note:
+                r["note"] = ""
+
+
+# ---- search ------------------------------------------------------------------------
+
+def fold(text):
+    """Text for comparing: no case, accents or apostrophes ("Don't" = "dont"),
+    and for each character the position it came from."""
+    if text.isascii():
+        low = text.lower()
+        if "'" not in low:
+            return low, None
+    out, where = [], []
+    for i, c in enumerate(text):
+        for d in unicodedata.normalize("NFKD", c).casefold():
+            if not unicodedata.combining(d) and d not in "'’":
+                out.append(d)
+                where.append(i)
+    return "".join(out), where
+
+
+def match(text, terms):
+    """Position of the first term in text if it contains them all, else None."""
+    low, where = fold(text)
+    at = [low.find(t) for t in terms]
+    if min(at, default=0) < 0:
+        return None
+    first = min(at, default=0)
+    return where[first] if where and first < len(where) else first
+
+
+def snippet(text, at, width=110):
+    text = text.strip()
+    if len(text) <= width:
+        return " ".join(text.split())
+    start = max(0, min(at - width // 3, len(text) - width))
+    end = min(len(text), start + width)
+    if start:
+        start = text.find(" ", start, at) + 1 or start
+    if end < len(text):
+        cut = text.rfind(" ", at, end)
+        end = cut if cut > at else end
+    return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
+
+
+def when(moment):
+    return f"{moment:%b} {moment.day}, {moment.year} {moment.hour % 12 or 12}:{moment:%M %p}"
+
+
+def read_transcript(note):
+    try:
+        with open(transcript(note), errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def search(query, limit=100):
+    """Notes and reminders containing every word (or part of a word) of query,
+    reminders first, each newest first.
+
+    A recording with reminders is found only as those, by its transcript too:
+    all of them if none has the words itself. Without words, only reminders that
+    stand for a recording are listed."""
+    terms = fold(query)[0].split()
+    status, found = read_json(STATUS, {}), []
+    reminders = read_json(REMINDERS, [])
+    of_note, notes = linked(reminders), all_notes()
+    recordings = {note for note, _ in notes}
+
+    def matches(r):
+        # the date as people type it, too: "march", "mar 5", "3/5/2027"
+        d = datetime.date.fromisoformat(r["date"]) if r.get("date") else None
+        dates = f" {spell(d.month, d.day, d.year)} {d.month}/{d.day}/{d.year} {time_label(r)}" if d else ""
+        return match(r["text"] + dates, terms) is not None
+    hits = {r["id"] for r in reminders if (matches(r) if terms else r.get("note") in recordings)}
+    for note, own in of_note.items():
+        if terms and not any(r["id"] in hits for r in own) and match(read_transcript(note), terms) is not None:
+            hits.update(r["id"] for r in own)
+    now = datetime.datetime.now()
+    for r in sorted(reminders, key=lambda r: r.get("date") or "9999", reverse=True):
+        if r["id"] in hits:
+            found.append({"kind": "reminder", "id": r["id"], "note": r["note"], "done": bool(r.get("done")),
+                          "when": label(r, now) if r.get("date") else "Needs fixing",
+                          "snippet": snippet(r["text"], match(r["text"], terms) or 0), "state": "done"})
+    for note, done in notes:
+        if note in of_note:
+            continue
+        moment = when(recorded(note))
+        if not done:
+            if not terms:
+                st = status.get(note, {})
+                found.append({"kind": "note", "note": note, "when": moment, "snippet": st.get("message", ""),
+                              "state": st.get("state", "missing")})
+            continue
+        text = read_transcript(note)
+        at = match(text, terms)
+        if at is not None:
+            found.append({"kind": "note", "note": note, "when": moment, "snippet": snippet(text, at),
+                          "state": "done"})
+    return {"total": len(found), "results": found[:limit]}
+
+
+# ---- the bar ------------------------------------------------------------------------
+
+def fingerprint():
+    """Changes whenever something the bar or panel shows may have changed."""
+    out = [datetime.date.today().isoformat(), in_progress()]
+    for p in (REMINDERS, STATUS, DIR):
+        try:
+            st = os.stat(p)
+            out.append((st.st_mtime_ns, st.st_ino, st.st_size))
+        except OSError:
+            out.append(None)
+    return out
+
+
+def snapshot():
+    now = datetime.datetime.now()
+    try:
+        reminders, status = read_json(REMINDERS, []), read_json(STATUS, {})
+        o = overview(reminders, now)
+
+        def row(r):
+            d = datetime.date.fromisoformat(r["date"]) if r.get("date") else None
+            return {"id": r["id"], "text": r["text"], "note": r["note"], "done": bool(r.get("done")),
+                    "problem": r.get("problem") or "", "heard": r.get("heard") or "",
+                    "label": label(r, now) if d else "",
+                    "kind": kind_of(r["text"]) or "reminder" if d else "",
+                    "relative": relative_label(r, now) if d else "", "exact": exact_label(r) if d else "",
+                    "bar": bar_label(r, now) if d else "", "tip": tip_label(r, now) if d else "",
+                    "today": d == now.date(),
+                    "date_input": f"{d.month}/{d.day}/{d.year}" if d else r.get("heard") or "",
+                    "hours": hours_label(r) if d else "",
+                    "time_input": hours_label(r).replace("–", "to") if d else ""}
+        states = [s.get("state") for s in status.values()]
+        done = sorted((r for r in reminders if r.get("done")), key=lambda r: r.get("date") or "", reverse=True)
+        return {"next": row(o["next"]) if o["next"] else None, "more": o["more"],
+                "overdue": [row(r) for r in o["overdue"]], "fix": [row(r) for r in o["fix"]],
+                "coming": [row(r) for r in o["coming"]],
+                "groups": [{"title": title, "rows": [row(r) for r in g]} for title, g in grouped(o["coming"], now)],
+                "done": [row(r) for r in done],
+                "pending": states.count("pending"), "failed": states.count("failed") + states.count("silent"),
+                "missing": sum(n not in status for n in missing()), "error": ""}
+    except (Problem, KeyError, TypeError, ValueError) as e:
+        return {"error": str(e) or "the reminders file is damaged"}
+
+
+def watch():
+    """A JSON line now and on every change, new days, reminders coming due and
+    the time left ("In 5 minutes") included, and a line {"player": ...} when what is playing changes. Also picks
+    up a queue that a shutdown interrupted. Playback stops when this does."""
+    with contextlib.suppress(Problem):
+        if any(s.get("state") == "pending" for s in read_json(STATUS, {}).values()):
+            start_worker()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    bar = select.poll()
+    bar.register(sys.stdout, 0)                              # reports only that the reader is gone
+    last, n, next_due, player, tick, minute, shown = None, 0, math.inf, None, 0, None, None
+    try:
+        while not bar.poll(0):
+            if tick % 4 == 0:
+                time.tzset()                                 # the computer's time zone may change
+            now = fingerprint() if tick % 4 == 0 else last
+            if now == last and time.time() // 60 != minute:  # the time left is shown in minutes
+                minute = time.time() // 60
+                if snapshot() != shown:
+                    last = None
+            if now != last or time.time() >= next_due:
+                last, n = now, n + 1
+                try:
+                    next_due = alert_due(datetime.datetime.now())
+                except (Problem, OSError, KeyError, TypeError, ValueError):      # snapshot() reports it
+                    next_due = math.inf
+                minute, shown = time.time() // 60, snapshot()
+                print(json.dumps({**shown, "revision": n}), flush=True)
+            now = playing()
+            if now != player:
+                player = now
+                print(json.dumps({"player": player}), flush=True)
+            tick += 1
+            time.sleep(0.25)
+    finally:
+        stop()
+
+
+# ---- commands ----------------------------------------------------------------------------
+
+def needs_terminal(path):
+    """The app xdg-open would use for path runs in a terminal (micro does), which
+    xdg-open does not provide."""
+    def ask(*args):
+        return subprocess.run(["xdg-mime", "query", *args], capture_output=True, text=True).stdout.strip()
+    app = ask("default", ask("filetype", path))
+    dirs = [os.environ.get("XDG_DATA_HOME") or f"{HOME}/.local/share",
+            *(os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")]
+    for d in dirs if app else []:
+        with contextlib.suppress(OSError), open(f"{d}/applications/{app}") as f:
+            return "Terminal=true" in f.read().splitlines()
+    return False
+
+
+def launch(path):
+    if not os.path.exists(path):
+        raise Problem(f"{path.replace(HOME, '~', 1)} does not exist")
+    terminal = ["ghostty", "-e"] if needs_terminal(path) and shutil.which("ghostty") else []
+    subprocess.Popen([*terminal, "xdg-open", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def main(argv):
+    cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+    as_json = "--json" in args[:1]
+    args = args[1:] if as_json else args
+    if cmd == "add" and len(args) == 1:
+        queue([note_name(args[0])])
+    elif cmd == "retry" and len(args) == 1:
+        note = note_name(args[0])
+        if os.path.exists(transcript(note)):
+            raise Problem(f"{note} already has a transcript")
+        queue([note])
+    elif cmd == "missing" and not args:
+        print("\n".join(missing()) or "every recording has a transcript")
+    elif cmd == "transcribe-missing" and not args:
+        notes = missing()
+        if notes:
+            queue(notes)
+        print(f"queued {len(notes)} recording(s)")
+    elif cmd == "search":
+        res = search(" ".join(args))
+        if as_json:
+            print(json.dumps(res))
+        else:
+            for r in res["results"]:
+                state = "" if r["state"] == "done" else f"[{r['state']}] "
+                print(f"{r['kind']:8}  {r['when']}  {state}{r['snippet']}\n          "
+                      f"{audio(r['note']) if r['note'] else 'typed'}")
+            print(f"{res['total']} found")
+    elif cmd == "reminders" and not args:
+        s = snapshot()
+        if s["error"]:
+            raise Problem(s["error"])
+        for title, key in (("Needs fixing", "fix"), ("Overdue", "overdue"), ("Coming up", "coming"), ("Done", "done")):
+            for r in s[key]:
+                print(f"{title:12}  {r['id']}  {r['label'] or r['problem']}: {r['text']}  ({r['note'] or 'typed'})")
+    elif cmd in ("done", "undo") and len(args) == 1:
+        change(args[0], done=cmd == "done")
+    elif cmd == "delete" and len(args) == 1:
+        delete(args[0])
+    elif cmd == "delete-recording" and len(args) == 1:
+        delete_recording(re.sub(r"\.(ogg|txt)$", "", os.path.basename(args[0])))
+    elif cmd == "edit" and len(args) == 3:
+        print(describe(edit(*args)))
+    elif cmd == "edit" and len(args) == 4:
+        rid, date, time, text = args
+        print(describe(edit(rid, date, text, time=time)))
+    elif cmd == "remind" and args:
+        print(describe(remind(" ".join(args))))
+    elif cmd == "text" and len(args) == 1:
+        with open(transcript(os.path.basename(args[0])), errors="replace") as f:
+            print(f.read(), end="")
+    elif cmd in ("play", "notify-play") and len(args) == 1:
+        note = re.sub(r"\.(ogg|txt)$", "", os.path.basename(args[0]))
+        try:
+            play(note)
+        except Problem as e:
+            if cmd == "play":
+                raise
+            run_apart(["notify-send", "-a", APP, "-u", "critical", "-i", "dialog-error",     # asked from a notification
+                       "Cannot play the recording", str(e)])
+    elif cmd == "pause" and not args:
+        pause()
+    elif cmd == "stop" and not args:
+        stop()
+    elif cmd == "open" and len(args) == 1:
+        launch(transcript(os.path.basename(args[0])))
+    elif cmd in ("show", "fix", "show-reminder") and len(args) == 1 or cmd == "panel" and not args:
+        # the panel, at a transcript, at a note's reminder that needs fixing, at the reminders, or at the search
+        context = "reminders" if cmd == "show-reminder" else f"{cmd}:{note_name(args[0])}" if args else "search"
+        r = subprocess.run(["noctalia", "msg", "panel-open", "local/voice-notes:panel", context],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise Problem(f"the panel did not open: {(r.stderr or r.stdout).strip()}")
+    elif cmd == "watch" and not args:
+        watch()
+    elif cmd == "_work" and not args:
+        work()
+    else:
+        print(__doc__.split("\n\nNOTE is")[0], file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except (Problem, OSError) as e:
+        print(f"voice-notes: {e}", file=sys.stderr)
+        sys.exit(1)
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)

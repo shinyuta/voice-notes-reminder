@@ -1,0 +1,29 @@
+# Recordings and transcripts
+*.ogg
+*.wav
+[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.txt
+
+# Reminders, queue and lock files
+reminders.json
+status.json
+.data.lock
+.worker.lock
+.player.lock
+*.tmp
+
+# Speech models and unfinished downloads
+*.bin
+*.part-*
+
+# Made by the installer
+*.bak-*
+*.new-*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Editors and system files
+.vscode/
+.idea/
+.DS_Store

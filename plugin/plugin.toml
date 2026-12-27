@@ -1,0 +1,31 @@
+# Voice notes: the next reminder on the bar, and a panel with every
+# reminder and a search over all voice-rec recordings. Everything is done by the
+# voice-notes script; service.luau runs its "watch", which prints a JSON
+# line on every change, and the widget and panel only draw and call it.
+
+id = "local/voice-notes"
+name = "Voice Notes"
+version = "1.4.1"
+plugin_api = 43
+author = "Yuta Kirihara"
+license = "MIT"
+dependencies = ["ffmpeg", "whisper-cli", "mpv"]
+tags = ["bar", "panel", "audio", "productivity"]
+icon = "bell"
+description = "Reminders and searchable transcripts from voice recordings."
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "reminder"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 640
+height = 620
+placement = "attached"
+open_near_click = true

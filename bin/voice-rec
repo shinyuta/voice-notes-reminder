@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""voice-rec: record the default microphone with PipeWire's pw-record.
+
+  voice-rec start    start recording (refuses if one is already running)
+  voice-rec stop     stop cleanly (SIGINT, so the .ogg is finalized)
+  voice-rec status   "recording: FILE" (exit 0) or "not recording" (exit 1)
+  voice-rec open     open the recordings folder (xdg-open)
+  voice-rec toggle   start or stop; made for a key binding
+
+Recordings: ~/Music/Recordings/YYYY-MM-DD_HH-MM-SS.ogg (Ogg Vorbis, mono,
+48 kHz) from the default PipeWire source at the moment recording starts.
+$VOICE_REC_DIR overrides the folder.
+
+Mute: if that source is muted, it is unmuted for the recording and muted again
+afterwards, but only if nobody touched its mute state in between. This is done
+by a small supervisor process that owns pw-record. It restores the mute state
+however the recording ends: `stop`, pw-record crashing, or the supervisor
+being terminated. A supervisor that was killed outright is cleaned up by the
+next voice-rec command.
+
+Every saved recording is handed to voice-notes, which transcribes it in the
+background and picks out spoken reminders.
+
+State: $XDG_RUNTIME_DIR/voice-rec/state.json, there only while a recording runs, so
+other programs can show that one is.
+Errors are printed; when not run from a terminal (a key binding) they are
+also shown as notifications.
+"""
+import datetime
+import fcntl
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DIR = os.environ.get("VOICE_REC_DIR", f"{HOME}/Music/Recordings")
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/voice-rec-{os.getuid()}", "voice-rec")
+STATE = f"{RUN}/state.json"         # present while a recording runs
+RESULT = f"{RUN}/last.json"         # how the last recording ended
+STOP_REQUEST = f"{RUN}/stop-requested"
+LOCK = f"{RUN}/lock"
+LOG = f"{RUN}/supervisor.log"
+NOTES = os.path.join(os.path.dirname(os.path.realpath(__file__)), "voice-notes")
+APP = "Voice Recorder"
+START_CHECK = 0.8                   # pw-record must survive this long to count as started
+
+
+def tilde(path):
+    return path.replace(HOME, "~", 1) if path.startswith(HOME) else path
+
+
+def notify(title, body="", urgency="normal", icon="audio-input-microphone"):
+    try:
+        subprocess.Popen(["notify-send", "-a", APP, "-u", urgency, "-i", icon, title, body],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+# "Recording saved": clicking the notification plays the recording (voice-notes
+# does, without a window), its "Show in folder" button opens the recordings folder.
+# notify-send waits while the notification is up, so this runs in its own detached
+# shell. The notification's number is kept meanwhile: voice-notes takes it back if
+# the recording turns out to be a reminder.
+SAVED_NOTIFY = r'''
+notify-send -p -a "$1" -u "$2" -i "$3" -A default="Play recording" -A folder="Show in folder" "$4" "$5" | {
+    read -r number && echo "$number" > "$9"
+    read -r choice
+    rm -f "$9"
+    case "$choice" in
+        default) "$8" notify-play "$6" ;;
+        folder) setsid -f xdg-open "$7" >/dev/null 2>&1 ;;
+    esac
+}
+'''
+
+
+def notify_file(title, body, path, urgency="normal", icon="audio-x-generic"):
+    """A notification about a saved recording, with Play / Show in folder actions."""
+    try:
+        subprocess.Popen(["sh", "-c", SAVED_NOTIFY, "voice-rec-notify", APP, urgency, icon, title, body,
+                          path, os.path.dirname(path), NOTES,
+                          f"{RUN}/notification-{os.path.basename(path)[:-4]}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def transcribe(path):
+    """Queue a finished recording for transcription; never affects the recording."""
+    try:
+        r = subprocess.run([NOTES, "add", path], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=30)
+        why = r.stderr.strip() if r.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = str(e)
+    if why:
+        print(f"voice-rec: not transcribed: {why}", flush=True)
+        notify("Could not start the transcription", f"{why}\nThe recording is saved.", "critical", "dialog-error")
+
+
+def interactive():
+    return sys.stderr.isatty()
+
+
+def fail(msg, code=1):
+    """Report an error: always on stderr, and as a notification from a key binding."""
+    print(f"voice-rec: {msg}", file=sys.stderr)
+    if not interactive():
+        notify("Voice recording failed", msg, "critical", "dialog-error")
+    return code
+
+
+def info(msg, title=None):
+    """A non-error answer (already recording / not recording)."""
+    print(msg)
+    if not interactive() and title:
+        notify(title, "")
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def remove(*paths):
+    for p in paths:
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+
+
+def alive(pid, needle):
+    """pid runs and its command line contains needle (guards against pid reuse)."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return needle.encode() in f.read()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+# ---- default source and its mute state (wpctl) ---------------------------
+
+def default_source():
+    """(node id, node.name, description) of the default source, or None."""
+    if not shutil.which("wpctl"):
+        return None
+    r = subprocess.run(["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"], capture_output=True, text=True)
+    if r.returncode or not r.stdout.startswith("id "):
+        return None
+    node_id = r.stdout.split(",", 1)[0].split()[1]
+    props = {}
+    for line in r.stdout.splitlines()[1:]:
+        k, sep, v = line.strip().lstrip("*").strip().partition(" = ")
+        if sep:
+            props[k] = v.strip('"')
+    if props.get("media.class") != "Audio/Source" or "node.name" not in props:
+        return None
+    return node_id, props["node.name"], props.get("node.description", props["node.name"])
+
+
+def is_muted(node_id):
+    """True/False, or None if the source is gone."""
+    r = subprocess.run(["wpctl", "get-volume", str(node_id)], capture_output=True, text=True)
+    if r.returncode or not r.stdout.startswith("Volume"):
+        return None
+    return "[MUTED]" in r.stdout
+
+
+def set_muted(node_id, muted):
+    return subprocess.run(["wpctl", "set-mute", str(node_id), "1" if muted else "0"]).returncode == 0
+
+
+# ---- state ---------------------------------------------------------------
+
+def current():
+    """The running recording's state, after cleaning up a dead one."""
+    st = read_json(STATE)
+    if not st:
+        return None
+    if alive(st.get("supervisor"), "voice-rec"):
+        return st
+    cleanup_stale(st)
+    return None
+
+
+def cleanup_stale(st):
+    """The supervisor was killed outright: finish its job."""
+    rec = st.get("recorder")
+    if alive(rec, "pw-record"):
+        os.kill(rec, signal.SIGINT)
+        for _ in range(50):
+            if not alive(rec, "pw-record"):
+                break
+            time.sleep(0.1)
+    if st.get("unmuted_by_us") and is_muted(st["source_id"]) is False:
+        set_muted(st["source_id"], True)
+    remove(STATE, STOP_REQUEST)
+    print(f"voice-rec: cleaned up a recording whose supervisor had died ({tilde(st.get('file', '?'))})",
+          file=sys.stderr)
+    if os.path.isfile(st.get("file", "")):
+        transcribe(st["file"])
+
+
+# ---- commands --------------------------------------------------------------
+
+def cmd_start():
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)          # two quick presses: one recording
+        st = current()
+        if st:
+            info(f"Already recording to {tilde(st['file'])}", "Already recording")
+            return 1
+        if not shutil.which("pw-record"):
+            return fail("pw-record is not installed (it comes with the pipewire-audio package)")
+        src = default_source()
+        if not src:
+            return fail("no default microphone: PipeWire has no default audio source")
+        try:
+            os.makedirs(DIR, exist_ok=True)
+        except OSError as e:
+            return fail(f"cannot create {tilde(DIR)}: {e.strerror}")
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        path, n = os.path.join(DIR, f"{stamp}.ogg"), 2
+        while os.path.exists(path):
+            path, n = os.path.join(DIR, f"{stamp}_{n}.ogg"), n + 1
+        remove(RESULT, STOP_REQUEST)
+        with open(LOG, "a") as log:
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "_supervise",
+                              json.dumps({"file": path, "source": src})],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        deadline = time.time() + START_CHECK + 4
+        while time.time() < deadline:
+            st, res = read_json(STATE), read_json(RESULT)
+            if res and res.get("file") == path:      # failed before it got going
+                return fail(res.get("message", "recording failed to start"))
+            if st and st.get("file") == path:
+                muted = " (microphone unmuted for it)" if st.get("unmuted_by_us") else ""
+                print(f"Recording {src[2]} to {tilde(path)}{muted}")
+                return 0
+            time.sleep(0.05)
+        return fail("the recorder did not report back; see " + tilde(LOG))
+
+
+def cmd_stop():
+    st = current()
+    if not st:
+        info("Not recording", "Not recording")
+        return 1
+    open(STOP_REQUEST, "w").close()
+    if alive(st.get("recorder"), "pw-record"):
+        os.kill(st["recorder"], signal.SIGINT)      # pw-record finalizes the file on SIGINT
+    deadline, termed = time.time() + 10, False
+    while alive(st["supervisor"], "voice-rec"):
+        if time.time() > deadline - 5 and not termed and alive(st.get("recorder"), "pw-record"):
+            os.kill(st["recorder"], signal.SIGTERM)
+            termed = True
+        if time.time() > deadline:
+            return fail("the recorder did not stop within 10 s")
+        time.sleep(0.05)
+    res = read_json(RESULT) or {}
+    if res.get("ok"):
+        print(f"Saved {tilde(res['file'])} ({res.get('seconds', 0):.1f} s)")
+        return 0
+    return fail(res.get("message", "recording ended without a result"))
+
+
+def cmd_status():
+    st = current()
+    if not st:
+        print("not recording")
+        return 1
+    secs = int(time.time() - st["started"])
+    print(f"recording: {st['file']}")
+    print(f"  source: {st['source_desc']} ({st['source_name']}), for {secs // 60}:{secs % 60:02d}"
+          + (", unmuted for the recording" if st.get("unmuted_by_us") else ""))
+    return 0
+
+
+def cmd_open():
+    os.makedirs(DIR, exist_ok=True)
+    if not shutil.which("xdg-open"):
+        return fail("xdg-open is not installed")
+    subprocess.Popen(["xdg-open", DIR], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    print(f"Opened {tilde(DIR)}")
+    return 0
+
+
+def cmd_toggle():
+    return cmd_stop() if current() else cmd_start()
+
+
+# ---- supervisor --------------------------------------------------------------
+
+def supervise(args):
+    """Own one recording: unmute, run pw-record, watch the mute state, re-mute,
+    report. Runs detached from the command that started it."""
+    path = args["file"]
+    node_id, node_name, desc = args["source"]
+    name = os.path.basename(path)
+    result = {"file": path, "ok": False}
+    owned = False                     # we unmuted it and nobody has touched it since
+    stopping = False
+
+    def log(m):
+        print(f"{datetime.datetime.now():%F %T} {m}", flush=True)
+
+    def finish(ok, message, title, body, kept=False):
+        if owned and is_muted(node_id) is False:
+            set_muted(node_id, True)
+            log(f"re-muted {node_name}")
+        result.update(ok=ok, message=message)
+        write_json(RESULT, result)
+        remove(STATE, STOP_REQUEST)
+        if kept:                      # a file to open: Play / Show in folder
+            notify_file(title, body, path, "normal" if ok else "critical",
+                        "audio-x-generic" if ok else "dialog-error")
+            transcribe(path)
+        else:
+            notify(title, body, "critical", "dialog-error")
+        log(message)
+
+    def on_term(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    was_muted = is_muted(node_id)
+    if was_muted is None:
+        msg = f"the microphone {desc} disappeared"
+        return finish(False, msg, "Voice recording failed", msg)
+    if was_muted:
+        if not set_muted(node_id, False):
+            msg = f"could not unmute {desc}"
+            return finish(False, msg, "Voice recording failed", msg)
+        owned = True
+        log(f"unmuted {node_name} for the recording")
+    try:
+        rec = subprocess.Popen(["pw-record", "--target", node_name, "--channels", "1", "--rate", "48000",
+                                "-P", '{ media.role=Communication node.description="Voice Recorder" }',
+                                path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        msg = f"pw-record failed to start: {e.strerror}"
+        return finish(False, msg, "Voice recording failed", msg)
+    started = time.time()
+    try:
+        rec.wait(START_CHECK)
+        err = (rec.stderr.read() or "").strip().splitlines()
+        msg = f"pw-record failed to start: {err[-1] if err else f'exit status {rec.returncode}'}"
+        remove(path)
+        return finish(False, msg, "Voice recording failed", msg)
+    except subprocess.TimeoutExpired:
+        pass
+    write_json(STATE, {"status": "recording", "file": path, "started": started,
+                       "supervisor": os.getpid(), "recorder": rec.pid, "source_id": node_id,
+                       "source_name": node_name, "source_desc": desc, "unmuted_by_us": owned})
+    notify("Recording started", f"{desc} → {name}"
+           + ("\nMicrophone unmuted for the recording" if owned else ""), icon="media-record")
+    log(f"recording {node_name} to {path}" + (" (unmuted)" if owned else ""))
+
+    # Watch the mute state while recording: once it differs from what we set,
+    # the user has taken over and it is left alone at the end.
+    sub = None
+    if shutil.which("pactl"):
+        sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    sent_int = False
+    while rec.poll() is None:
+        if stopping and not sent_int:
+            rec.send_signal(signal.SIGINT)
+            sent_int = True
+        changed = True
+        if sub:
+            changed = False
+            ready, _, _ = select.select([sub.stdout], [], [], 0.5)
+            if ready:
+                chunk = os.read(sub.stdout.fileno(), 65536).decode(errors="replace")
+                if not chunk:
+                    sub.wait()
+                    sub = None
+                changed = " on source " in chunk or " on server " in chunk
+        else:
+            time.sleep(0.5)
+        if changed and owned and is_muted(node_id) is True:
+            owned = False
+            log(f"{node_name} was muted by someone else during the recording; leaving it alone")
+    if sub:
+        sub.terminate()
+    secs = time.time() - started
+    err = (rec.stderr.read() or "").strip().splitlines()
+    requested = stopping or os.path.exists(STOP_REQUEST)
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    result["seconds"] = secs
+    if requested and size > 0:
+        return finish(True, f"saved {path} ({secs:.1f} s)", "Recording saved", f"{name}\nin {tilde(DIR)}", kept=True)
+    why = err[-1] if err else f"pw-record exited with status {rec.returncode}"
+    if size > 0:
+        return finish(False, f"recording stopped unexpectedly ({why}); kept {path}",
+                      "Recording stopped unexpectedly", f"{why}\nWhat was recorded is in {name}", kept=True)
+    return finish(False, f"recording stopped unexpectedly ({why}); nothing was saved",
+                  "Recording stopped unexpectedly", why)
+
+
+USAGE = """usage: voice-rec start|stop|status|open|toggle
+  start   record the default microphone to ~/Music/Recordings/<date_time>.ogg
+  stop    stop and save the recording
+  status  is a recording running, and to which file
+  open    open the recordings folder
+  toggle  start or stop (for a key binding)"""
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    os.makedirs(RUN, exist_ok=True)
+    if cmd == "_supervise" and len(argv) == 3:
+        return supervise(json.loads(argv[2])) or 0
+    commands = {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "open": cmd_open,
+                "toggle": cmd_toggle}
+    if cmd not in commands or len(argv) > 2:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return commands[cmd]()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

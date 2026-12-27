@@ -365,10 +365,10 @@ def work():
 # what the notification is about, a recording or for "due" a reminder; a click anywhere else is the first one.
 PLAY_AND_FOLDER = [("Play recording", "notify-play"), ("Show in folder", "folder")]
 NOTICES = {
-    "added": ("normal", "appointment-soon", [("Show", "show"), *PLAY_AND_FOLDER]),
+    "added": ("normal", "x-office-calendar", [("Show", "show"), *PLAY_AND_FOLDER]),
     "failed": ("critical", "dialog-error", [("Try again", "retry"), *PLAY_AND_FOLDER]),
     "fix": ("critical", "dialog-error", [("Fix it", "fix"), *PLAY_AND_FOLDER]),
-    "due": ("critical", "appointment-soon", [("Show", "show-reminder"), ("Mark as done", "done"), ("Snooze", "snooze")]),
+    "due": ("critical", "x-office-calendar", [("Show", "show-reminder"), ("Mark as done", "done"), ("Snooze", "snooze")]),
 }
 
 # Runs detached, because notify-send waits for the click.

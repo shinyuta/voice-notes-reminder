@@ -105,6 +105,12 @@ If you've turned plugins on or off inside Noctalia, it ignores the `enabled` lis
 
 Bind a key to `voice-rec toggle` in your compositor. It starts a recording, and the next press stops and saves it. Use the full path, since compositors don't always have `~/.local/bin` on their `PATH`.
 
+Umbriel, in the `[keybinds]` table of `~/.config/umbriel/config.toml`:
+
+```toml
+"Mod+V" = { action = "spawn ~/.local/bin/voice-rec toggle", repeat = false }
+```
+
 Hyprland, in `hyprland.lua`:
 
 ```lua

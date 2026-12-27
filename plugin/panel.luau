@@ -348,7 +348,7 @@ local function searchList()
     table.insert(rows, ui.label({ key = "more", text = `{found.total - MAX_ROWS} more; type more words to narrow it down`,
       color = "on_surface_variant", fontSize = 12 }))
   elseif (found.total or 0) == 0 then
-    table.insert(rows, hint("search", query == "" and "No recordings yet." or `Nothing found for "{query}".`))
+    table.insert(rows, hint("search", query == "" and "No recordings or reminders yet." or `Nothing found for "{query}".`))
   end
   return rows
 end

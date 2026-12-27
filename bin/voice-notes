@@ -1803,20 +1803,18 @@ def search(query, limit=100):
     reminders first, each newest first.
 
     A recording with reminders is found only as those, by its transcript too:
-    all of them if none has the words itself. Without words, only reminders that
-    stand for a recording are listed."""
+    all of them if none has the words itself. Without words, everything is listed."""
     terms = fold(query)[0].split()
     status, found = read_json(STATUS, {}), []
     reminders = read_json(REMINDERS, [])
     of_note, notes = linked(reminders), all_notes()
-    recordings = {note for note, _ in notes}
 
     def matches(r):
         # the date as people type it, too: "march", "mar 5", "3/5/2027"
         d = datetime.date.fromisoformat(r["date"]) if r.get("date") else None
         dates = f" {spell(d.month, d.day, d.year)} {d.month}/{d.day}/{d.year} {time_label(r)}" if d else ""
         return match(r["text"] + dates, terms) is not None
-    hits = {r["id"] for r in reminders if (matches(r) if terms else r.get("note") in recordings)}
+    hits = {r["id"] for r in reminders if matches(r)}
     for note, own in of_note.items():
         if terms and not any(r["id"] in hits for r in own) and match(read_transcript(note), terms) is not None:
             hits.update(r["id"] for r in own)

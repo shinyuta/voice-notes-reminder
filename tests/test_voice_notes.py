@@ -884,8 +884,13 @@ class Search(Base):
     def test_empty_lists_everything_newest_first(self):
         res = self.v.search("  ")["results"]
         self.assertEqual([(r["note"][:10], r["state"]) for r in res],
-                         [("2026-01-03", "missing"), ("2026-01-02", "done"), ("2026-01-01", "done")])
-        self.assertEqual(res[1]["when"], "Jan 2, 2026 8:00 AM")
+                         [("2026-01-10", "done"), ("2026-01-03", "missing"), ("2026-01-02", "done"), ("2026-01-01", "done")])
+        self.assertEqual(res[2]["when"], "Jan 2, 2026 8:00 AM")
+
+    def test_empty_lists_typed_reminders_too(self):
+        self.store(("2026-03-05", "typed", {"note": ""}), ("2026-03-04", "its recording is gone"), (None, "no date"))
+        self.assertEqual([r["snippet"] for r in self.v.search("")["results"] if r["kind"] == "reminder"],
+                         ["no date", "typed", "its recording is gone"])
 
     def test_snippet_shows_the_match(self):
         self.recording("2026-01-04_08-00-00", "word " * 200 + "Pineapple " + "word " * 200)

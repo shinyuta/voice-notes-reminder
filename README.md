@@ -12,6 +12,9 @@ Press a key, say "Reminder for tomorrow at 8:30, call the dentist", and press it
 
 Everything else you say is saved as a note you can search and play back.
 
+> [!NOTE]
+> I made this for my own use. It's still very new and a work in progress, so expect bugs and changes.
+
 <!-- Screenshot 1 goes here: docs/demo.gif -->
 
 ## Quick start
@@ -175,7 +178,7 @@ In the next table, `NOTE` is a recording's name, such as `2026-03-05_14-30-00`. 
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     key([Key press]) --> rec[voice-rec]
     rec -->|".ogg"| notes[voice-notes]
     notes <-->|"audio, text"| whisper[whisper.cpp]

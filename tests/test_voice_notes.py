@@ -894,6 +894,7 @@ class Transcribing(Base):
                 w.writeframes(struct.pack("<2h", loud, -loud) * 8000)
             self.assertEqual(self.v.loudest(path) < self.v.SILENCE_DB, silent)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_unreadable_audio(self):
         self.recording()
         with mock.patch.object(self.v.shutil, "which", return_value="/x"), mock.patch.object(self.v, "MODEL", SCRIPT):

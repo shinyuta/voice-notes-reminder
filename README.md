@@ -288,7 +288,7 @@ From the repository's folder:
 python3 -m unittest discover -s tests
 ```
 
-They use a temporary folder, not your recordings or reminders. The playback tests need `mpv` and `ffmpeg` and make no sound. The plugin tests need `lua`. Each is skipped without them.
+They use a temporary folder, not your recordings or reminders. The playback tests need `mpv` and `ffmpeg` and make no sound. The plugin tests need `lua`. Each is skipped without them. The recorder tests use a stand-in for the microphone. GitHub runs all of these on every push, with ShellCheck and Luau's checker.
 
 ## Uninstall
 

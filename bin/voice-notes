@@ -78,7 +78,7 @@ import unicodedata
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/voice-notes"))
-from phrases import (EXAMPLES, Problem, capital, clock, find_reminders, kind_of, read_fields,  # noqa: E402
+from phrases import (EXAMPLES, Problem, capital, clock, find_reminders, kind_of, read_fields,
                      spell, understand)
 
 HOME = os.path.expanduser("~")

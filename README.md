@@ -125,7 +125,7 @@ If you said these on Wednesday, March 4, 2026 at 2 PM:
 
 The widget shows the next reminder and the time left, such as `3D`, `5H` or `45M`. Overdue reminders and ones that need fixing are counted in front. Click it to open the panel.
 
-<!-- Screenshot 2 goes here: docs/bar.webp -->
+<img src="docs/bar.webp" width="174" alt="Bar widget showing a work shift in 12 hours">
 
 ### In the panel
 
@@ -133,9 +133,11 @@ Add, tick off, edit and delete reminders in the Reminders tab. They're grouped i
 
 The Search tab looks through every transcript and reminder, and you can read or play a recording from there.
 
-<!-- Screenshot 3 goes here: docs/panel.webp -->
+<img src="docs/panel.webp" width="766" alt="Reminders tab with a box to add a reminder, and reminders grouped into this week and later">
 
-<!-- Screenshot 4 goes here: docs/search.webp -->
+<img src="docs/playback.webp" width="766" alt="Reminders tab playing the recording behind a reminder">
+
+<img src="docs/search.webp" width="766" alt="Search tab listing upcoming and finished reminders">
 
 You get a notification when a reminder is due, with a button to mark it as done.
 

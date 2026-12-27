@@ -199,21 +199,12 @@ next_steps() {
 
 Installed. Two things are left.
 
-1. Add this to a .toml file in ~/.config/noctalia/, such as config.toml.
-   If you already have an "enabled" list, add "local/voice-notes" to it.
+1. With Noctalia running, turn the plugin on:
 
-[plugins]
-enabled = ["local/voice-notes"]
+noctalia msg plugins source add voice-notes path "$PLUGINS"
+noctalia msg plugins enable local/voice-notes
 
-[[plugins.source]]
-kind = "path"
-name = "local"
-location = "$PLUGINS"
-
-[widget.voice_notes]
-type = "local/voice-notes:reminder"
-
-   Then add "voice_notes" to a section of your bar.
+   Then add Voice Notes to your bar in Noctalia's Settings, under Bar, Bar Widgets.
 
 2. Bind a key in your compositor to:
 
@@ -249,8 +240,11 @@ Kept:
   reminders                   $(short "${VOICE_NOTES_DIR:-$HOME/.local/share/voice-notes}")
   speech model                $(short "$DEFAULT_MODEL")
 
-Also remove "local/voice-notes", [widget.voice_notes] and "voice_notes" from your
-Noctalia settings, and the key binding. Keep the [[plugins.source]] entry if you
+Now turn the plugin off, then remove Voice Notes from your bar and the key binding:
+
+noctalia msg plugins disable local/voice-notes
+
+If you used a config file, remove its settings too. Keep the plugin source if you
 have other plugins in $(short "$PLUGINS").
 EOF
 }

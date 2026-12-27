@@ -29,7 +29,7 @@ cd voice-notes-reminder
 
 It also downloads the speech model (190 MB). Then:
 
-1. Add the settings it prints to Noctalia. See [Noctalia setup](#noctalia-setup).
+1. Turn the plugin on and add it to your bar. See [Noctalia setup](#noctalia-setup).
 2. Bind a key to `voice-rec toggle`. See [Key binding](#key-binding).
 
 It's safe to run again. If an installed file differs from this version, the old one is kept beside it with `.bak-` and the date in its name.
@@ -66,7 +66,21 @@ sha256sum ~/.local/share/whisper-models/ggml-small.en-q5_1.bin
 
 ## Noctalia setup
 
-Add this to a `.toml` file in `~/.config/noctalia/`, such as `config.toml`. The installer prints it with your own path filled in.
+With Noctalia running, add the plugin folder and turn the plugin on:
+
+```bash
+noctalia msg plugins source add voice-notes path ~/.local/share/noctalia-plugins
+noctalia msg plugins enable local/voice-notes
+```
+
+Then open Noctalia's Settings → Bar → Bar Widgets and add Voice Notes to a section.
+
+To check that it's on, run `noctalia msg plugins list`. The line for `local/voice-notes` should say `enabled`.
+
+<details>
+<summary>With a config file instead</summary>
+
+Add this to a `.toml` file in `~/.config/noctalia/`, such as `config.toml`, with your own path:
 
 ```toml
 [plugins]
@@ -74,7 +88,7 @@ enabled = ["local/voice-notes"]
 
 [[plugins.source]]
 kind = "path"
-name = "local"
+name = "voice-notes"
 location = "/home/you/.local/share/noctalia-plugins"
 
 [widget.voice_notes]
@@ -83,7 +97,9 @@ type = "local/voice-notes:reminder"
 
 If you already have an `enabled` list, add `"local/voice-notes"` to it. Then add `"voice_notes"` to a section of your bar.
 
-Settings changed inside Noctalia are saved in `~/.local/state/noctalia/settings.toml` and win over this file.
+If you've turned plugins on or off inside Noctalia, it ignores the `enabled` list in this file. Use the `enable` command above.
+
+</details>
 
 ## Key binding
 
@@ -296,7 +312,7 @@ They use a temporary folder, not your recordings or reminders. The playback test
 ./install.sh --uninstall
 ```
 
-This keeps your recordings, transcripts, reminders and the speech model. Remove the settings from [Noctalia setup](#noctalia-setup) and the key binding yourself.
+This keeps your recordings, transcripts, reminders and the speech model. Then run `noctalia msg plugins disable local/voice-notes`, and remove Voice Notes from your bar and the key binding. If you used a config file, remove its settings too.
 
 ## Built with
 

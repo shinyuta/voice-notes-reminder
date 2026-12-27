@@ -48,6 +48,7 @@ From the repository's folder:
 
 ```bash
 install -Dm755 -t ~/.local/bin bin/voice-rec bin/voice-notes
+install -Dm644 -t ~/.local/lib/voice-notes lib/voice-notes/*.py
 install -Dm644 -t ~/.local/share/noctalia-plugins/voice-notes plugin/*
 ```
 
@@ -205,6 +206,7 @@ flowchart TB
 |---|---|
 | [`bin/voice-rec`](bin/voice-rec) | Recorder |
 | [`bin/voice-notes`](bin/voice-notes) | Transcription, reminders, search, playback and notifications |
+| [`lib/voice-notes/phrases.py`](lib/voice-notes/phrases.py) | Reads dates, times and reminders from what was said |
 | [`plugin/`](plugin) | Noctalia plugin: service, bar widget and panel |
 | [`tests/`](tests) | Tests |
 | [`install.sh`](install.sh) | Installer and uninstaller |

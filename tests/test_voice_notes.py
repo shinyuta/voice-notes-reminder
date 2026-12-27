@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for bin/voice-notes (transcripts, reminders, search).
+"""Tests for bin/voice-notes and lib/voice-notes (transcripts, reminders, search).
 
 Run from the repository's folder:  python3 -m unittest discover -s tests
 Files go to a temporary directory; no notifications, no speech engine.
@@ -15,6 +15,7 @@ import random
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -43,6 +44,7 @@ class Base(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("voice_notes", SCRIPT)
         self.v = importlib.util.module_from_spec(importlib.util.spec_from_loader("voice_notes", loader))
         loader.exec_module(self.v)
+        self.phrases = sys.modules["phrases"]                # which it has loaded
         self.v.notify = self.notify = mock.Mock()
         self.v.start_worker = self.start_worker = mock.Mock()
 
@@ -77,10 +79,10 @@ class Base(unittest.TestCase):
 
 class Dates(Base):
     def find(self, text):
-        return [(r["date"], r["text"]) for r in self.v.find_reminders(text, NOW)]
+        return [(r["date"], r["text"]) for r in self.phrases.find_reminders(text, NOW)]
 
     def problem(self, text):
-        found = self.v.find_reminders(text, NOW)
+        found = self.phrases.find_reminders(text, NOW)
         self.assertEqual(len(found), 1, text)
         self.assertIsNone(found[0]["date"], text)
         return found[0]["problem"]
@@ -123,7 +125,7 @@ class Dates(Base):
         self.assertEqual(self.find("Reminder for 5 people"), [("2026-01-10", "5 people")])
 
     def test_text_after_the_date_is_kept(self):
-        r = self.v.find_reminders("Reminder for March 5th, 26 eggs", NOW)[0]
+        r = self.phrases.find_reminders("Reminder for March 5th, 26 eggs", NOW)[0]
         self.assertEqual((r["date"], r["text"], r["heard"]), ("2026-03-05", "26 eggs", "March 5th"))
 
     def test_past_and_today(self):
@@ -131,7 +133,7 @@ class Dates(Base):
         self.assertEqual(self.find("Reminder for January 10th 2026 pay rent"), [("2026-01-10", "Pay rent")])
 
     def test_no_text(self):
-        r = self.v.find_reminders("Reminder for March 5th 2026.", NOW)[0]
+        r = self.phrases.find_reminders("Reminder for March 5th 2026.", NOW)[0]
         self.assertEqual((r["date"], r["text"]), ("2026-03-05", ""))
         self.assertIn("nothing was said", r["problem"])
 
@@ -140,7 +142,7 @@ class Dates(Base):
                 "and reminder for buy milk. Reminder for three five twenty twenty-six water plants.")
         self.assertEqual(self.find(text), [("2026-03-05", "Call the dentist"), ("2026-04-01", "Pay taxes"),
                                            ("2026-01-10", "Buy milk"), ("2026-03-05", "Water plants")])
-        r, = self.v.find_reminders("Reminder for 3/5/2026 call at 3 p.m.", NOW)
+        r, = self.phrases.find_reminders("Reminder for 3/5/2026 call at 3 p.m.", NOW)
         self.assertEqual((r["date"], r["time"], r["text"]), ("2026-03-05", "15:00", "Call"))
 
     def test_ordinary_notes(self):
@@ -164,13 +166,13 @@ class When(Base):
     def check(self, now, cases):
         for said, date, time_, text in cases:
             with self.subTest(said, now=str(now)):
-                r = self.v.understand(said, now)
+                r = self.phrases.understand(said, now)
                 self.assertEqual((r["date"], r["time"], r["text"], r["problem"]), (date, time_, text, None))
                 if time_:
                     self.assertGreater(self.v.due(r), now.timestamp())
 
     def field(self, text, now=AFTERNOON):
-        d = self.v.read_field(text, now)
+        d = self.phrases.read_field(text, now)
         return d["date"], d["time"]
 
     def test_am_or_pm_is_whichever_comes_next(self):
@@ -218,7 +220,7 @@ class When(Base):
                      "tomorrow call mom at 5pm", "  CALL mom   TOMORROW  at 5 PM ", "Remind me to call mom tomorrow at 5pm.",
                      "set a reminder for tomorrow, 5pm: call mom", "remind me at 5pm tomorrow to call mom"):
             with self.subTest(said):
-                r = self.v.understand(said, AFTERNOON)
+                r = self.phrases.understand(said, AFTERNOON)
                 self.assertEqual((r["date"], r["time"], r["text"].lower()), ("2026-12-23", "17:00", "call mom"))
 
     def test_other_numbers_stay_in_the_text(self):
@@ -242,10 +244,10 @@ class When(Base):
                 ("12/22 at 8am", AFTERNOON, "2026-12-23", "today"), ("tuesday at 8am", AFTERNOON, "2026-12-29", "today"),
                 ("march 5", AFTERNOON, "2027-03-05", "this year"), ("the 15th", AFTERNOON, "2027-01-15", "this month")):
             with self.subTest(said):
-                d = self.v.read_field(said, now)
+                d = self.phrases.read_field(said, now)
                 self.assertEqual(d["date"], date)
                 self.assertIn(moved, d["moved"])
-        self.assertEqual(self.v.read_field("8:30pm", AFTERNOON)["moved"], "")
+        self.assertEqual(self.phrases.read_field("8:30pm", AFTERNOON)["moved"], "")
         # during the evening, "this evening" is still today
         self.assertEqual(self.field("this evening", at("2026-12-22T21:00")), ("2026-12-22", None))
 
@@ -283,9 +285,9 @@ class When(Base):
         self.assertEqual(self.field("in 2 hours", at("2027-03-14T01:00")), ("2027-03-14", "04:00"))
         # 1:00 to 2:00 comes twice on November 7, 2027
         first = at("2027-11-07T01:50")
-        d = self.v.read_field("in 20 minutes", first)
+        d = self.phrases.read_field("in 20 minutes", first)
         self.assertEqual((d["time"], d["fold"], self.v.due(d) - first.timestamp()), ("01:10", 1, 1200))
-        d = self.v.read_field("1:30am", first)
+        d = self.phrases.read_field("1:30am", first)
         self.assertEqual((d["date"], d["time"], self.v.due(d) - first.timestamp()), ("2027-11-07", "01:30", 2400))
         self.assertEqual(self.field("tomorrow at 9am", at("2027-03-13T12:00")), ("2027-03-14", "09:00"))
 
@@ -300,7 +302,7 @@ class When(Base):
         rnd = random.Random(1)
         for _ in range(6000):
             said = " ".join(rnd.choice(words) for _ in range(rnd.randint(1, 6)))
-            r = self.v.understand(said, AFTERNOON)
+            r = self.phrases.understand(said, AFTERNOON)
             if not r["date"]:
                 self.assertTrue(r["problem"], said)
             elif r["time"]:
@@ -310,7 +312,7 @@ class When(Base):
 
     def test_spoken_forms(self):
         def find(text, now=AFTERNOON):
-            return [(r["date"], r["time"], r["text"]) for r in self.v.find_reminders(text, now)]
+            return [(r["date"], r["time"], r["text"]) for r in self.phrases.find_reminders(text, now)]
         self.assertEqual(find("Reminder for Tuesday, November 17th, Maple Street Owls game at 6.45.", at("2026-11-17T15:00")),
                          [("2026-11-17", "18:45", "Maple Street Owls game")])
         self.assertEqual(find("Remind me to call mom at 5 p.m. The weather is nice. Reminder four tomorrow, buy milk."),
@@ -450,7 +452,7 @@ class Alerts(Base):
         self.store(("2099-03-05", "x", {"time": "20:30"}), ("2099-03-05", "y"))
         rows = self.v.snapshot()["coming"]
         self.assertEqual([(r["date_input"], r["time_input"]) for r in rows], [("3/5/2099", "8:30 PM"), ("3/5/2099", "")])
-        self.assertEqual([self.v.read_fields(r["date_input"], r["time_input"], NOW)["time"] for r in rows], ["20:30", None])
+        self.assertEqual([self.phrases.read_fields(r["date_input"], r["time_input"], NOW)["time"] for r in rows], ["20:30", None])
 
 
 class Overview(Base):
@@ -590,13 +592,13 @@ class Kinds(Base):
                            ("see if it works", ""), ("homework", ""), ("workout", ""), ("coworker lunch", ""), ("network", ""),
                            ("for example, call", ""), ("examine the car", ""), ("gamers meet", ""), ("endgame", ""),
                            ("reassignment form", ""), ("Call mom", ""), ("", ""), ("Prüfungsexam", "")):
-            self.assertEqual(self.v.kind_of(text), kind, text)
+            self.assertEqual(self.phrases.kind_of(text), kind, text)
 
     def test_with_several_the_most_important_counts(self):
-        self.assertEqual(self.v.kind_of("Finish the game design assignment before the exam"), "exam")
-        self.assertEqual(self.v.kind_of("Video game assignment"), "assignment")
-        self.assertEqual(self.v.kind_of("Work on the history assignment"), "assignment")
-        self.assertEqual(self.v.kind_of("Game after work"), "game")
+        self.assertEqual(self.phrases.kind_of("Finish the game design assignment before the exam"), "exam")
+        self.assertEqual(self.phrases.kind_of("Video game assignment"), "assignment")
+        self.assertEqual(self.phrases.kind_of("Work on the history assignment"), "assignment")
+        self.assertEqual(self.phrases.kind_of("Game after work"), "game")
 
     def kinds(self):
         s = self.v.snapshot()
@@ -623,14 +625,14 @@ class Kinds(Base):
                            ("Reminder, exam on March 5th.", "Exam"), ("Remind me about work on March 5th.", "Work"),
                            ("Remind me I have an exam on March 5th", "I have an exam"),
                            ("Reminder. Reminder for exam on March 5th.", "Exam")):
-            self.assertEqual([(r["date"], r["text"]) for r in self.v.find_reminders(said, NOW)], [("2026-03-05", text)], said)
+            self.assertEqual([(r["date"], r["text"]) for r in self.phrases.find_reminders(said, NOW)], [("2026-03-05", text)], said)
         for said in ("Remind me about the example on March 5th.", "Remind me about the exam.",
                      "I told her the reminder about the game on March 5th was late."):
-            self.assertEqual(self.v.find_reminders(said, NOW), [], said)
+            self.assertEqual(self.phrases.find_reminders(said, NOW), [], said)
 
     def test_a_type_and_a_day_are_enough(self):
         def found(said):
-            return [(r["date"], r["time"], r["text"]) for r in self.v.find_reminders(said, NOW)]
+            return [(r["date"], r["time"], r["text"]) for r in self.phrases.find_reminders(said, NOW)]
         for said, *want in (
                 ("Work meeting at 9am to 5pm on Thursday the 29th.", ("2026-01-29", "09:00", "Work meeting")),
                 ("Work on November 9th at 9 a.m.", ("2026-11-09", "09:00", "Work")),
@@ -646,7 +648,7 @@ class Kinds(Base):
                      "Is there work on Friday?", "Homework due tomorrow.", "It works on Friday.", "The exam is hard.",
                      "He thinks that we should all work on Friday.", "We lost the game on Friday.", "Call mom tomorrow."):
             self.assertEqual(found(said), [], said)
-        r, = self.v.find_reminders("Exam on Monday the 27th.", NOW)
+        r, = self.phrases.find_reminders("Exam on Monday the 27th.", NOW)
         self.assertIn("is a Tuesday, not a Monday", r["problem"])
 
     def test_time_ranges(self):
@@ -660,7 +662,7 @@ class Kinds(Base):
                 ("tomorrow at 8am to 12 call the bank", "08:00", None, "12 call the bank"),
                 ("call tomorrow 8am to 4:75", "08:00", None, "Call until 4:75"), ("call tomorrow at 8pm", "20:00", None, "Call"),
                 ("read 3 to 5 pages tomorrow", None, None, "Read 3 to 5 pages")):
-            r = self.v.understand(said, NOW)
+            r = self.phrases.understand(said, NOW)
             self.assertEqual((r["date"], r["time"], r["end"], r["text"]), ("2026-01-11", time, end, text), said)
 
     def test_edit_a_range(self):

@@ -5,6 +5,7 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BIN="$HOME/.local/bin"
+LIB="$HOME/.local/lib/voice-notes"
 PLUGINS="$HOME/.local/share/noctalia-plugins"
 PLUGIN="$PLUGINS/voice-notes"
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -17,6 +18,7 @@ MODEL_SHA256="bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30"
 FILES=(
     "bin/voice-rec|$BIN/voice-rec|755"
     "bin/voice-notes|$BIN/voice-notes|755"
+    "lib/voice-notes/phrases.py|$LIB/phrases.py|644"
     "plugin/plugin.toml|$PLUGIN/plugin.toml|644"
     "plugin/shared.luau|$PLUGIN/shared.luau|644"
     "plugin/service.luau|$PLUGIN/service.luau|644"
@@ -235,7 +237,8 @@ uninstall() {
             set_aside "$to"
         fi
     done
-    rmdir -- "$PLUGIN" 2>/dev/null || true
+    rm -f -- "$LIB"/__pycache__/phrases.*.pyc            # made by Python
+    rmdir -- "$LIB/__pycache__" "$LIB" "$PLUGIN" 2>/dev/null || true
     cat <<EOF
 
 Kept:
